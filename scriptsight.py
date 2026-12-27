@@ -12,6 +12,7 @@ import queue
 import re
 import shutil
 import stat
+import statistics
 import sys
 import threading
 import time
@@ -101,7 +102,7 @@ def read_json(path, object_hook=None):
 
 def _check_setting(key, value):
     """Return ``value`` converted to the type expected for ``key``, or raise an error."""
-    limits = {'thumb_size': (64, 256), 'min_score': (0, 1), 'min_area': (0, 1)}
+    limits = {'thumb_size': (64, 256), 'min_score': (0, 1), 'min_area': (0, 5)}
     default = DEFAULT_CONFIG.get(key)
     if isinstance(default, bool):
         if isinstance(value, str):
@@ -401,8 +402,12 @@ def thumbnail_shape(pages):
     return (max(w for w, h in shapes), max(h for w, h in shapes)) if shapes else (1.0, 1.0)
 
 
-def filter_pages(pages, sel_tools, sel_orients, sel_colors, no_words, min_score=0.0, area_ratio=0.0):
-    """Return the matching pages, each with only its matching words."""
+def filter_pages(pages, sel_tools, sel_orients, sel_colors, no_words, min_score=0.0, min_size=0.0):
+    """Return the matching pages, each with only its matching words.
+
+    min_size is relative to the area of the typical (median) word of the same page. This makes
+    pages comparable whatever their resolution and size, and a single huge word has no influence.
+    """
     results = []
     for page in pages:
         # 1) confidence threshold
@@ -412,8 +417,13 @@ def filter_pages(pages, sel_tools, sel_orients, sel_colors, no_words, min_score=
         if no_words == bool(words):
             continue
 
-        # 3) property filters
         if words:
+            # 3) word size, based on all words of the page
+            if min_size > 0:
+                limit = min_size * statistics.median(w.area for w in words)
+                words = [w for w in words if w.area >= limit]
+
+            # 4) property filters
             if sel_tools:
                 words = [w for w in words if w.tool in sel_tools]
             if sel_orients:
@@ -422,9 +432,6 @@ def filter_pages(pages, sel_tools, sel_orients, sel_colors, no_words, min_score=
                 words = [w for w in words
                          if rgb_to_label(parse_color(w.color_code or '0-0-0')) in sel_colors]
 
-            # 4) word size, relative to the largest remaining word of the page
-            limit = area_ratio * max((w.area for w in words), default=0.0)
-            words = [w for w in words if w.area >= limit]
             if not words:
                 continue
 
@@ -1086,9 +1093,10 @@ ABOUT_TEXT = ('ScriptSight\n'
 HELP_SCORE_TEXT = ('Set the minimum word-detection confidence required for the results to be considered. This number '
                    'represents the model confidence score.')
 
-HELP_AREA_TEXT = ('Set the minimum word size, as a ratio of the area of the largest word on the page that matches the '
-                  'selected properties. Smaller words are not drawn by "Overlay predictions". This does not change '
-                  'which pages are shown.')
+HELP_AREA_TEXT = ('Set the minimum word size, compared with the typical (median) word on the same page: 0.5 means at '
+                  'least half its area, 2 means at least twice its area. Pages without a matching word of this size '
+                  'are not shown.\n\nWords are only compared with words on the same page, so the resolution of the '
+                  'images and the size of the pages have no influence.')
 
 
 def enable_dpi_awareness():
@@ -1151,9 +1159,9 @@ def build_window(cfg):
                 sg.Listbox(values=list(values), select_mode='multiple', size=(20, rows), key=key),
                 sg.Text('', size=(4, 1))]
 
-    def ratio_slider(label, value, key, help_key):
+    def slider(label, value, maximum, step, key, help_key):
         return [sg.Text(label, size=(14, 1)),
-                sg.Slider((0.0, 1.0), value, resolution=0.05, orientation='h', size=(20, 15), key=key),
+                sg.Slider((0.0, maximum), value, resolution=step, orientation='h', size=(20, 15), key=key),
                 sg.Button('?', key=help_key, tooltip=f'What does {label} do?')]
 
     filters = [
@@ -1168,9 +1176,9 @@ def build_window(cfg):
             sg.Checkbox('Overlay predictions', key='-OVERLAY-', tooltip='Draw the matching words onto the pages'),
             sg.Button('Clear selection', tooltip='Reset all properties')],
         property_list('Text Orientation', '-ORIENTS-', 3)
-        + ratio_slider('Min. confidence', cfg['min_score'], '-MIN_SCORE-', '-HELP_SCORE-'),
+        + slider('Min. confidence', cfg['min_score'], 1.0, 0.05, '-MIN_SCORE-', '-HELP_SCORE-'),
         property_list('Text Colour', '-COLORS-', 6, cfg['basic_colors'])
-        + ratio_slider('Min. word size', cfg['min_area'], '-MIN_AREA-', '-HELP_AREA-'),
+        + slider('Min. word size', cfg['min_area'], 5.0, 0.1, '-MIN_AREA-', '-HELP_AREA-'),
         [sg.HorizontalSeparator()],
     ]
     layout = [

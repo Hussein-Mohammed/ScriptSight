@@ -26,6 +26,12 @@ python scriptsight.py
 The word polygons (`segmentation`) must be in pixels of the image files. A resized copy of the images would show the
 overlays in the wrong place.
 
+## Word size
+
+*Min. word size* compares the area of each word with the typical (median) word on the same page. For example, 0.5 means
+at least half its area, and 2 at least twice its area. Pages without a matching word of this size are not shown. Image
+resolution and page size have no influence, because words are only compared within their page.
+
 ## Configuration
 
 ScriptSight stores its settings in `config.json`, next to the script or executable. If that folder is read-only,
