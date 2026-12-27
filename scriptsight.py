@@ -533,6 +533,13 @@ def word_polygons(word):
             yield seg
 
 
+def label_font(size):
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:  # Pillow before 10.1
+        return ImageFont.load_default()
+
+
 def draw_words(img, words, scale=(1.0, 1.0), offset=(0, 0), width=5, font=None, label_height=10):
     """Draw word outlines, and their writing tools if a font is given, onto an RGB image.
 
@@ -607,8 +614,9 @@ def draw_overlay_and_save(page, dst, partial, cfg):
         elif file_format == 'TIFF' and src.mode == '1':
             options['compression'] = 'tiff_lzw'  # fax compression cannot hold colours
         img = to_rgb(src)
-        font = ImageFont.load_default() if cfg['show_tool_labels'] else None
-        draw_words(img, page.words, font=font)
+        size = max(10, round(max(img.size) / 90))  # so that labels stay readable on large scans
+        font = label_font(size) if cfg['show_tool_labels'] else None
+        draw_words(img, page.words, font=font, label_height=size + 2)
         img.save(partial, format=file_format, **options)
 
 
@@ -1053,13 +1061,6 @@ class PreviewCanvas:
                        label_height=self.font_size + 2)
         self.photo = ImageTk.PhotoImage(shown, master=self.canvas)
         self.canvas.create_image(width / 2, height / 2, image=self.photo)
-
-
-def label_font(size):
-    try:
-        return ImageFont.load_default(size)
-    except TypeError:  # Pillow before 10.1
-        return ImageFont.load_default()
 
 
 # ---- Main GUI ----
