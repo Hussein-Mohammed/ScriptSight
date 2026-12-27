@@ -1,52 +1,40 @@
 """
 GUI Image Explorer: Filter and preview images based on JSON annotations.
-Requirements: pysimplegui (free on PyPI), Pillow
+Requirements: PySimpleGUI (4.60 or newer), Pillow. See requirements.txt.
 """
-import os
-import io
-import sys
+import ctypes
+import gc
+import hashlib
 import json
-import shutil
-from pathlib import Path
-import uuid
-from datetime import datetime
-import threading
+import math
+import os
 import queue
+import re
+import shutil
+import stat
+import sys
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
+from tkinter import ttk
+from typing import NamedTuple
 
-# GUI import prefers free PyPI package
 try:
-    import pysimplegui as sg
-except ImportError:
     import PySimpleGUI as sg
+except ImportError:
+    import FreeSimpleGUI as sg  # drop-in replacement with the same interface
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageTk, JpegImagePlugin
 
-centers = {
-    'black': (10, 10, 10),
-    'grey': (150, 150, 150),
-    'blue': (60, 60, 190),
-    'red': (200, 20, 0),
-    'white': (255, 255, 255),
-    # 'orange': (255, 165, 0),
-    # 'yellow': (255, 255, 0),
-    'green': (0, 255, 0),
-    # 'cyan': (0, 255, 255),
-    # 'light_blue': (173, 216, 230),
-    # 'navy': (0, 0, 128),
-    # 'purple': (128, 0, 128),
-    # 'brown': (150, 75, 0),
-}
-# define your “super‐groups”, any others you want to collapse, or leave unlisted to pass through
-group_map = {
-    'blue': ['blue'],  # , 'light_blue', 'cyan', 'purple'],
-    'red': ['red'],  # , 'orange'],
-    'black': ['black'],  # , 'brown'],
-}
-# invert for quick lookup
-parent = {}
-for big, childs in group_map.items():
-    for c in childs:
-        parent[c] = big
+# Large scans are expected here, so raise Pillow's "decompression bomb" limit
+Image.MAX_IMAGE_PIXELS = 500_000_000
+
+# Every colour rgb_to_label() can return, in the order used for output folder names
+COLOR_LABELS = ['black', 'grey', 'blue', 'red', 'white', 'green']
 
 
 # ---- Configuration ----
@@ -55,15 +43,30 @@ def app_folder():
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
     # running as a normal script
-    return Path(__file__).parent
+    return Path(__file__).resolve().parent
+
+
+def data_folder():
+    """Folder for config.json, the thumbnail cache and the default output.
+
+    This is the application folder. If that is read-only (e.g. Program Files),
+    'ScriptSight' in the user's home folder is used instead.
+    """
+    for folder in (SCRIPT_DIR, Path.home() / 'ScriptSight'):
+        probe = folder / f'.write_test_{os.getpid()}'
+        try:
+            folder.mkdir(exist_ok=True)
+            probe.touch()
+            probe.unlink()
+            return folder
+        except OSError:
+            continue
+    return SCRIPT_DIR
 
 
 SCRIPT_DIR = app_folder()
-# make sure these live next to the EXE, not in a temp dir
-(SCRIPT_DIR / ".thumb_cache").mkdir(exist_ok=True)
-(SCRIPT_DIR / "output").mkdir(exist_ok=True)
-
-CONFIG_PATH = SCRIPT_DIR / 'config.json'
+DATA_DIR = data_folder()
+CONFIG_PATH = DATA_DIR / 'config.json'
 DEFAULT_CONFIG = {
     'json_folder': '',
     'img_folder': '',
@@ -71,97 +74,130 @@ DEFAULT_CONFIG = {
     'thumb_size': 128,
     'min_score': 0.0,
     'min_area': 0.0,
-    'cache_folder': str(SCRIPT_DIR / '.thumb_cache'),
+    'cache_folder': '.thumb_cache',
     'cache_enabled': False,
     'show_tool_labels': True,
 
-    # NEW: color config (tweak in config.json)
-    'show_tool_labels': True,
+    # colour classification (tweak in config.json)
     'lab_c_grey': 20.0,  # ↓ chroma → grey/black/white
     'lab_l_black': 30.0,  # ≤ black
     'lab_l_white': 99.0,  # ≥ white
-    'basic_colors': ['black', 'grey', 'white', 'red', 'green', 'blue']
+    'basic_colors': ['black', 'grey', 'white', 'red', 'green', 'blue'],
+
+    'window_size': None,  # [width, height] of the last session
 }
 GLOBAL_CFG = DEFAULT_CONFIG.copy()
 
-# ---- Annotation Cache ----
-# mapping from JSON file path to {"mtime": float, "data": dict}
-_ANNOTATION_CACHE = {}
+
+def read_json(path):
+    """Parse a JSON file saved as UTF-8 (with or without BOM) or in the Windows code page."""
+    raw = Path(path).read_bytes()
+    try:
+        return json.loads(raw)
+    except UnicodeDecodeError:
+        return json.loads(raw.decode('cp1252', errors='replace'))
 
 
-def _load_json_cached(path):
-    """Load and cache JSON data, reusing parsed content when unchanged."""
-    path = str(path)
-    mtime = os.path.getmtime(path)
-    entry = _ANNOTATION_CACHE.get(path)
-    if entry and entry["mtime"] == mtime:
-        return entry["data"]
-
-    data = json.loads(Path(path).read_text())
-    _ANNOTATION_CACHE[path] = {"mtime": mtime, "data": data}
-    return data
-
-
-def clear_annotation_cache():
-    """Clear cached annotation data.
-
-    Should be called when the user switches JSON directories to avoid
-    cross-directory cache contamination.
-    """
-    _ANNOTATION_CACHE.clear()
-
-
-# ---- Popup ----
-def show_error(msg):
-    layout = [[sg.Text(msg)], [sg.Button('OK')]]
-    win = sg.Window('Error', layout, modal=True, finalize=True)
-    while True:
-        ev, _ = win.read()
-        if ev in (sg.WIN_CLOSED, 'OK'):
-            break
-    win.close()
+def _check_setting(key, value):
+    """Return ``value`` converted to the type expected for ``key``, or raise an error."""
+    limits = {'thumb_size': (64, 256), 'min_score': (0, 1), 'min_area': (0, 1)}
+    default = DEFAULT_CONFIG.get(key)
+    if isinstance(default, bool):
+        if isinstance(value, str):
+            return {'true': True, 'false': False}[value.strip().lower()]
+        return bool(value)
+    if isinstance(default, (int, float)):
+        low, high = limits.get(key, (-math.inf, math.inf))
+        return type(default)(min(max(float(value), low), high))
+    if isinstance(default, str):
+        if any(ord(ch) < 32 for ch in value):  # "C:\temp" typed with a single backslash
+            raise ValueError('control character in path')
+        return value
+    if key == 'basic_colors':
+        return [c for c in value if c in COLOR_LABELS] or default
+    if key == 'window_size' and value is not None:
+        width, height = value
+        return [int(width), int(height)]
+    return value
 
 
-# ---- Config I/O ----
 def load_config():
-    if CONFIG_PATH.exists():
+    """Return the settings and a message about anything in config.json that was ignored."""
+    path = CONFIG_PATH if CONFIG_PATH.exists() else SCRIPT_DIR / 'config.json'
+    cfg = DEFAULT_CONFIG.copy()
+    if not path.exists():
+        return cfg, ''
+    try:
+        cfg.update(read_json(path))
+    except (OSError, ValueError, TypeError) as err:
+        backup = CONFIG_PATH.with_name('config.json.bak')
         try:
-            cfg = json.loads(CONFIG_PATH.read_text())
-            cfg = {**DEFAULT_CONFIG, **cfg}
-            cfg['show_tool_labels'] = bool(cfg.get('show_tool_labels', True))
-            return cfg
-        except:
-            pass
-    return DEFAULT_CONFIG.copy()
+            shutil.copyfile(path, backup)
+            note = f'A copy was kept as {backup.name}.'
+        except OSError:
+            note = ''
+        return cfg, (f'config.json could not be read, so default settings are used. {note}\n\n{err}\n\n'
+                     'Windows paths in this file need / or \\\\ instead of a single \\.')
+    ignored = []
+    for key in DEFAULT_CONFIG:
+        try:
+            cfg[key] = _check_setting(key, cfg[key])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            cfg[key] = DEFAULT_CONFIG[key]
+            ignored.append(key)
+    if ignored:
+        return cfg, 'These values in config.json are not valid and were ignored: ' + ', '.join(ignored)
+    return cfg, ''
 
 
 def save_config(cfg):
+    data = {**DEFAULT_CONFIG, **cfg}
+    partial = CONFIG_PATH.with_name('config.json.part')
     try:
-        data = {**DEFAULT_CONFIG, **cfg}
-        CONFIG_PATH.write_text(json.dumps(data, indent=4))
-    except:
-        pass
+        partial.write_text(json.dumps(data, indent=4), encoding='utf-8')
+        os.replace(partial, CONFIG_PATH)
+    except OSError:
+        pass  # settings are not worth interrupting the user for
 
 
-# ---- Helpers ----
+def cache_folder(cfg):
+    """Thumbnail cache folder, or None when caching is switched off."""
+    if not cfg['cache_enabled']:
+        return None
+    # earlier versions stored a dated sub-folder of .thumb_cache in config.json
+    if not cfg['cache_folder'] or '.thumb_cache' in Path(cfg['cache_folder']).parts:
+        return DATA_DIR / '.thumb_cache'
+    return DATA_DIR / cfg['cache_folder']
+
+
+def clean_path(text):
+    """Strip blanks and the quotes added by 'Copy as path' in Windows Explorer."""
+    text = text.strip()
+    if len(text) > 1 and text[0] == text[-1] == '"':
+        text = text[1:-1].strip()
+    return text
+
+
+# ---- Colours ----
 def parse_color(code):
+    """Return 'R-G-B' as a tuple. Codes that cannot be read count as white."""
     try:
-        return tuple(map(int, code.split('-')))
-    except:
-        return (255, 255, 255)
+        parts = code if isinstance(code, (list, tuple)) else re.split('[-,]', code)
+        r, g, b = (min(max(int(float(p)), 0), 255) for p in parts)
+        return r, g, b
+    except (TypeError, ValueError, OverflowError):
+        return 255, 255, 255
 
 
-def rgb_to_label(code):
-    try:
-        r, g, b = map(int, code.split('-'))
-    except Exception:
-        r, g, b = (255, 255, 255)
+@lru_cache(maxsize=None)
+def rgb_to_label(rgb):
+    """Classify an (R, G, B) tuple as one of COLOR_LABELS, using the CIELAB colour space."""
 
     def srgb_to_lin(u):
         u = u / 255.0
         return u / 12.92 if u <= 0.04045 else ((u + 0.055) / 1.055) ** 2.4
 
-    R, G, B = map(srgb_to_lin, (r, g, b))
+    R, G, B = map(srgb_to_lin, rgb)
 
     # RGB -> XYZ (D65)
     X = 0.4124564 * R + 0.3575761 * G + 0.1804375 * B
@@ -179,61 +215,252 @@ def rgb_to_label(code):
     a = 500 * (fx - fy)
     b_ = 200 * (fy - fz)
 
-    C = (a * a + b_ * b_) ** 0.5
-    C_GREY = float(GLOBAL_CFG.get('lab_c_grey', 20.0))
-    L_BLACK = float(GLOBAL_CFG.get('lab_l_black', 30.0))
-    L_WHITE = float(GLOBAL_CFG.get('lab_l_white', 99.0))
-
-    if C < C_GREY:
-        if L <= L_BLACK: return 'black'
-        if L >= L_WHITE: return 'white'
+    if math.hypot(a, b_) < GLOBAL_CFG['lab_c_grey']:
+        if L <= GLOBAL_CFG['lab_l_black']:
+            return 'black'
+        if L >= GLOBAL_CFG['lab_l_white']:
+            return 'white'
         return 'grey'
 
-    import math
-    h = (math.degrees(math.atan2(b_, a)) + 360.0) % 360.0
+    h = math.degrees(math.atan2(b_, a)) % 360.0
 
     def angdist(x, c):
         d = abs(x - c) % 360.0
         return min(d, 360.0 - d)
 
-    centers = {'red': 0.0, 'green': 135.0, 'blue': 270.0}
-    return min(centers, key=lambda k: angdist(h, centers[k]))
+    hues = {'red': 0.0, 'green': 135.0, 'blue': 270.0}
+    return min(hues, key=lambda k: angdist(h, hues[k]))
 
 
-def find_image_file(img_dir, name):
-    stem, _ = os.path.splitext(name)
-    for ext in ('.jpg', '.png'):
-        p = Path(img_dir) / f"{stem}{ext}"
-        if p.exists():
-            return str(p)
+# ---- Reading the JSON files ----
+class Word(NamedTuple):
+    """One annotated text region."""
+    score: float
+    area: float
+    tool: str
+    orient: str
+    color_code: object  # 'R-G-B', or None if the JSON has no colour
+    segmentation: object
+    bbox: object
+
+
+class Page(NamedTuple):
+    """One page image with its words."""
+    notebook: str  # name of the JSON file and of the image folder
+    name: str
+    width: float  # image size according to the JSON, 0 if unknown
+    height: float
+    words: list
+    path: str = ''  # image file, filled in once it has been found
+
+
+class FilterResult(NamedTuple):
+    pages: list  # matching pages whose image file exists
+    total: int  # number of pages in all JSON files
+    missing: list  # matching pages without an image file
+    problems: list  # messages about JSON files that could not be used
+    tools: list
+    orients: list
+
+
+def _number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _read_notebook(path):
+    """Return the pages of one JSON file and a list of problems found in it."""
+    data = read_json(path)
+    if not isinstance(data, dict):
+        raise ValueError('not a computational visual catalogue')
+
+    words = {}
+    for ann in data.get('annotations') or []:
+        if 'page_position' in ann:  # describes the page crop, not a word
+            continue
+        words.setdefault(ann.get('image_id'), []).append(Word(
+            score=_number(ann.get('score')),
+            area=_number(ann.get('area')),
+            tool=sys.intern(str(ann.get('writing_tool') or '').lower()),
+            orient=sys.intern(str(ann.get('orientation') or '').lower()),
+            color_code=(ann['color_code'] or '-') if 'color_code' in ann else None,  # '-' counts as white
+            segmentation=ann.get('segmentation'),
+            bbox=ann.get('bbox'),
+        ))
+
+    pages = []
+    known = set()
+    for img in data.get('images') or []:
+        known.add(img['id'])
+        pages.append(Page(
+            notebook=path.stem,
+            name=PureWindowsPath(img['file_name']).name,  # accepts both / and \
+            width=_number(img.get('width')),
+            height=_number(img.get('height')),
+            words=words.get(img['id'], []),
+        ))
+
+    unknown = sum(len(found) for image_id, found in words.items() if image_id not in known)
+    problems = [f'{path.name}: {unknown} annotations belong to no listed image'] if unknown else []
+    return pages, problems
+
+
+# JSON file path -> ((modification time, size), pages, problems)
+_NOTEBOOK_CACHE = {}
+
+
+def load_notebooks(json_folder, job=None):
+    """Read all JSON files of a folder, reusing files that have not changed.
+
+    Returns the pages of all files and a list of problems. A file that cannot be
+    used is reported there and does not affect the others.
+    """
+    # upper() gives the order in which Windows lists the files
+    files = sorted(Path(json_folder).glob('*.json'), key=lambda p: p.name.upper())
+    files = [f for f in files if not f.name.startswith('._')]  # macOS leftovers on shared drives
+    pages, problems = [], []
+    for i, path in enumerate(files):
+        if job:
+            if job.cancelled.is_set():
+                return pages, problems
+            job.progress(i, len(files))
+        try:
+            info = path.stat()
+            version = (info.st_mtime_ns, info.st_size)
+            entry = _NOTEBOOK_CACHE.get(path)
+            if not entry or entry[0] != version:
+                entry = (version, *_read_notebook(path))
+                _NOTEBOOK_CACHE[path] = entry
+        except Exception as err:  # any malformed content: report it and go on
+            problems.append(f'{path.name}: {type(err).__name__}: {err}')
+            continue
+        pages.extend(entry[1])
+        problems.extend(entry[2])
+
+    # forget files of other folders
+    for path in set(_NOTEBOOK_CACHE) - set(files):
+        _NOTEBOOK_CACHE.pop(path, None)
+    return pages, problems
+
+
+def gather_properties(pages):
+    """Return the writing tools and orientations that occur on the pages."""
+    tools, orients = set(), set()
+    for page in pages:
+        for word in page.words:
+            tools.add(word.tool)
+            orients.add(word.orient)
+    return sorted(tools - {''}), sorted(orients - {''})
+
+
+# ---- Filtering ----
+def list_files(folder):
+    try:
+        return {os.path.normcase(name) for name in os.listdir(folder)}
+    except OSError:
+        return set()
+
+
+def find_image_file(folder, files, name):
+    """Return the image path for a file name from the JSON, or None.
+
+    The file with exactly this name comes first if it is one of the usual image types,
+    then the same name with another extension. ``files`` is the result of list_files(folder).
+    """
+    stem, ext = os.path.splitext(name)
+    types = ['.jpg', '.png', '.jpeg', '.tif', '.tiff', '.bmp', '.webp']
+    if ext.lower() in types:
+        types.insert(0, ext.lower())
+    for candidate in [stem + other for other in types] + [name]:
+        if os.path.normcase(candidate) in files:
+            return os.path.join(folder, candidate)
     return None
 
 
+def filter_pages(pages, sel_tools, sel_orients, sel_colors, no_words, min_score=0.0, area_ratio=0.0):
+    """Return the matching pages, each with only its matching words."""
+    results = []
+    for page in pages:
+        # 1) confidence threshold
+        words = [w for w in page.words if w.score >= min_score]
+
+        # 2) no-text pages, or pages with at least one word
+        if no_words == bool(words):
+            continue
+
+        # 3) property filters
+        if words:
+            if sel_tools:
+                words = [w for w in words if w.tool in sel_tools]
+            if sel_orients:
+                words = [w for w in words if w.orient in sel_orients]
+            if sel_colors:
+                words = [w for w in words
+                         if rgb_to_label(parse_color(w.color_code or '0-0-0')) in sel_colors]
+
+            # 4) word size, relative to the largest remaining word of the page
+            limit = area_ratio * max((w.area for w in words), default=0.0)
+            words = [w for w in words if w.area >= limit]
+            if not words:
+                continue
+
+        results.append(page._replace(words=words))
+    return results
+
+
+def scan_folder(job, json_folder):
+    """Background task: find the properties available in a JSON folder."""
+    pages, problems = load_notebooks(json_folder, job)
+    return (*gather_properties(pages), problems, len(pages))
+
+
+def filter_and_collect(job, json_folder, img_root, vals):
+    """Background task: find all pages that match the selection in the window."""
+    pages, problems = load_notebooks(json_folder, job)
+    matches = filter_pages(
+        pages, vals['-TOOLS-'], vals['-ORIENTS-'], vals['-COLORS-'], vals['-NO_WORDS-'],
+        float(vals['-MIN_SCORE-']), float(vals['-MIN_AREA-']))
+
+    found, missing, folders = [], [], {}
+    for page in matches:
+        folder = os.path.join(img_root, page.notebook)
+        if folder not in folders:
+            folders[folder] = list_files(folder)
+        path = find_image_file(folder, folders[folder], page.name)
+        if path:
+            found.append(page._replace(path=path))
+        else:
+            missing.append(page)
+    return FilterResult(found, len(pages), missing, problems, *gather_properties(pages))
+
+
+# ---- Output names ----
 def build_filter_subdir(vals):
-    """Return a subdirectory name representing current filter selections.
+    """Return a folder name representing the filter selection.
 
     Parameters
     ----------
     vals : dict
-        Dictionary of current GUI values.
+        Dictionary of GUI values.
 
     Returns
     -------
     str
         A string encoding the selected filters, thresholds, overlay flag,
-        and today's date. This name is used for both caching and saving
-        results.
+        and today's date.
     """
     parts = []
     if vals['-NO_WORDS-']:
         parts.append('no-text')
     else:
-        if vals['-TOOLS-']:
-            parts.append('_'.join(vals['-TOOLS-']))
-        if vals['-ORIENTS-']:
-            parts.append('_'.join(vals['-ORIENTS-']))
-        if vals['-COLORS-']:
-            parts.append('_'.join(vals['-COLORS-']))
+        colors = sorted(vals['-COLORS-'], key=COLOR_LABELS.index)
+        for selection in (vals['-TOOLS-'], vals['-ORIENTS-'], colors):
+            if selection:
+                parts.append('_'.join(selection))
+        # characters that Windows does not allow in folder names
+        parts = [re.sub(r'[<>:"/\\|?*\x00-\x1f]', '-', '_'.join(parts))[:150]] if parts else []
     parts.append(f"conf-{vals['-MIN_SCORE-']}")
     parts.append(f"size-{vals['-MIN_AREA-']}")
     # overlay only makes sense if there are words
@@ -243,560 +470,1133 @@ def build_filter_subdir(vals):
     return '_'.join(parts)
 
 
-# ---- Data Scanning ----
-def gather_properties(json_folder):
-    tools, orients, colors = set(), set(), set()
-    for jf in Path(json_folder).glob('*.json'):
-        data = _load_json_cached(jf)
-        for ann in data.get('annotations', []):
-            wt = ann.get('writing_tool', '').lower()
-            ori = ann.get('orientation', '').lower()
-            tools.add(wt) if wt else None
-            orients.add(ori) if ori else None
-            colors.add(rgb_to_label(ann.get('color_code', '0-0-0')))
-    return sorted(tools), sorted(orients), sorted(colors)
+def output_names(pages):
+    """Return one file name per page.
 
-
-# ---- Filtering ----
-def filter_and_collect(json_folder, img_root, sel_tools, sel_orients, sel_colors,
-                       no_words, min_score=0.0, area_ratio=0.0):
-    results = []
-    for jf in Path(json_folder).glob('*.json'):
-        data = _load_json_cached(jf)
-        ann_map = {}
-        for ann in data.get('annotations', []):
-            ann_map.setdefault(ann['image_id'], []).append(ann)
-        folder = Path(img_root) / jf.stem
-
-        for img in data.get('images', []):
-            anns = ann_map.get(img['id'], [])
-
-            # 1) drop page-crop anns
-            anns = [a for a in anns if 'page_position' not in a]
-
-            # 2) confidence threshold
-            anns = [a for a in anns if a.get('score', 0.0) >= min_score]
-
-            # 3) no_words shortcut
-            if no_words:
-                if anns:
-                    continue  # we only want images with zero anns
-            else:
-                if not anns:
-                    continue  # we need at least one annotation
-
-            # 4) apply the tool/orient/color filters once
-            if sel_tools:
-                anns = [a for a in anns
-                        if a.get('writing_tool', '').lower() in sel_tools]
-
-            if sel_orients:
-                anns = [a for a in anns
-                        if a.get('orientation', '').lower() in sel_orients]
-
-            if sel_colors:
-                anns = [a for a in anns
-                        if rgb_to_label(a.get('color_code', '0-0-0')) in sel_colors]
-
-            # 5) compute max area & enforce min_word_size
-            local_max = max((float(a.get('area', 0.0)) for a in anns), default=0.0)
-            anns = [a for a in anns
-                    if float(a.get('area', 0.0)) >= area_ratio * local_max]
-
-            # 6) re-apply no_words / must-have-anns check
-            if no_words:
-                if anns:
-                    continue
-            else:
-                if not anns:
-                    continue
-
-            # finally, load the file and record it
-            full = find_image_file(folder, Path(img['file_name']).name)
-            if full:
-                results.append((full, anns))
-
-    return results
-
-
-# ---- Overlay Drawing & Save ----
-def draw_overlay_and_save(src, dst=None, anns=None, cfg=None, return_image=False):
-    """Draw annotations on an image and either save or return the result.
-
-    Parameters
-    ----------
-    src : str or Path
-        Source image path.
-    dst : str or Path, optional
-        Destination path for the saved overlay image. Ignored if
-        ``return_image`` is True.
-    anns : list, optional
-        Annotations to draw.
-    cfg : dict, optional
-        Configuration dict controlling overlay options.
-    return_image : bool, optional
-        If True, return the annotated :class:`PIL.Image.Image` instead of
-        saving to ``dst``.
+    Pages keep the name of their image. Only if the same name occurs more than once
+    is the notebook added in front, so that no page overwrites another.
     """
-    anns = anns or []
-    cfg = cfg or {}
+    names = [os.path.basename(page.path) for page in pages]
+    count = {}
+    for name in names:
+        count[name.lower()] = count.get(name.lower(), 0) + 1
 
-    with Image.open(src) as img:
-        img = img.convert('RGB')
-        draw = ImageDraw.Draw(img)
-        font = ImageFont.load_default()
-        for ann in anns:
-            color = parse_color(ann.get('color_code', '255-255-0'))
-            tool = ann.get('writing_tool', '').upper()
-            for seg in ann.get('segmentation', []):
-                pts = [(int(seg[i]), int(seg[i + 1])) for i in range(0, len(seg), 2)]
-                draw.line(pts + [pts[0]], width=5, fill=color)
-                if tool and cfg.get('show_tool_labels', True):
-                    x, y = pts[0]
-                    draw.text((x, max(y - 10, 0)), tool, font=font, fill=color)
-        if return_image:
-            return img.copy()
-        if dst:
-            img.save(dst)
+    used = {name for name, n in count.items() if n == 1}
+    result = []
+    for page, name in zip(pages, names):
+        if count[name.lower()] > 1:
+            stem, ext = os.path.splitext(f'{page.notebook}_{name}')
+            name, n = stem + ext, 2
+            while name.lower() in used:
+                name, n = f'{stem}_{n}{ext}', n + 1
+            used.add(name.lower())
+        result.append(name)
+    return result
 
 
-# ---- Thumbnail Generation ----
-def make_thumbnail(full, anns, cfg, overlay):
-    sz = cfg['thumb_size']
-    cache = Path(cfg['cache_folder']) / str(sz)
-    cache.mkdir(parents=True, exist_ok=True)
+# ---- Images ----
+def to_rgb(img):
+    if img.mode.startswith('I'):  # 16-bit greyscale: scale to 8 bit, convert() would clip it
+        img = img.convert('I').point(lambda v: v * (1 / 256)).convert('L')
+    return img if img.mode == 'RGB' else img.convert('RGB')
 
-    # incorporate thresholds to avoid stale overlays
-    ms = int(cfg.get('min_score', 0.0) * 100)
 
-    # compute this image’s page bbox area (fallback to full image if no anns)
-    with Image.open(full) as img:
-        img = img.convert('RGB')
-        W, H = img.size
+def word_polygons(word):
+    """Yield the outlines of a word as flat coordinate lists [x1, y1, x2, y2, ...]."""
+    found = False
+    if isinstance(word.segmentation, (list, tuple)):
+        segments = word.segmentation
+        if segments and isinstance(segments[0], (int, float)):
+            segments = [segments]
+        for seg in segments:
+            if isinstance(seg, (list, tuple)) and len(seg) >= 2:
+                found = True
+                yield seg
+    if not found and isinstance(word.bbox, (list, tuple)) and len(word.bbox) == 4:
+        x, y, w, h = map(_number, word.bbox)
+        yield [x, y, x + w, y, x + w, y + h, x, y + h]
 
-        # find the first annotation that has page_position
-        page_ann = next((a for a in anns if 'page_position' in a), None)
-        if page_ann:
-            xc, yc, rw, rh = page_ann['page_position']
+
+def annotation_scale(page, size):
+    """Factors from JSON coordinates to pixels of an image with the given size.
+
+    These differ from 1 only if the image is a resized copy of the annotated one.
+    """
+    width, height = size
+    if page.width > 0 and page.height > 0:
+        sx, sy = width / page.width, height / page.height
+        if abs(sx - sy) <= 0.02 * max(sx, sy):
+            return sx, sy
+    return 1.0, 1.0
+
+
+def draw_words(img, words, scale=(1.0, 1.0), offset=(0, 0), width=5, font=None, label_height=10):
+    """Draw word outlines, and their writing tools if a font is given, onto an RGB image.
+
+    offset is the position of the image within the page, if it shows only a part of it.
+    """
+    draw = ImageDraw.Draw(img)
+    for word in words:
+        color = parse_color(word.color_code or '255-255-0')
+        for seg in word_polygons(word):
+            try:
+                pts = [(int(seg[i] * scale[0] - offset[0]), int(seg[i + 1] * scale[1] - offset[1]))
+                       for i in range(0, len(seg) - 1, 2)]
+            except (TypeError, ValueError, OverflowError):
+                continue  # not a list of numbers
+            draw.line(pts + [pts[0]], width=width, fill=color)
+            if font and word.tool:
+                x, y = pts[0]
+                draw.text((x, max(y - label_height, round(-offset[1]))), word.tool.upper(), font=font, fill=color)
+
+
+def replace_file(src, dst):
+    """Move src to dst, even if dst exists and is write-protected."""
+    if os.path.exists(dst):
+        os.chmod(dst, stat.S_IREAD | stat.S_IWRITE)
+    for attempt in range(5):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:  # on Windows, a virus scanner may hold a new file for a moment
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
+
+
+def save_page(page, dst, overlay, cfg):
+    """Copy a page image to dst, with its words drawn onto it if overlay is set."""
+    partial = f'{dst}.part'  # so that an interrupted save leaves no incomplete image
+    try:
+        if overlay and page.words:
+            draw_overlay_and_save(page, dst, partial, cfg)
         else:
-            # fallback to full-image as “page”
-            xc, yc, rw, rh = 0.5, 0.5, 1.0, 1.0
-
-        crop_w, crop_h = rw * W, rh * H
-        page_area = crop_w * crop_h
-
-        ma = int(cfg.get('min_area', 0.0) * page_area)
-        flag = 'ov' if overlay else 'no'
-
-        stem = Path(full).stem
-        thumb = cache / f"{stem}_{flag}_s{ms:02d}_a{ma}.png"
-
-        if cfg['cache_enabled'] and thumb.exists():
-            return str(thumb)
-
-        if overlay and anns:
-            draw, imgfont = ImageDraw.Draw(img), ImageFont.load_default()
-            for ann in anns:
-                col = parse_color(ann.get('color_code', '255-255-0'))
-                tool = ann.get('writing_tool', '').upper()
-                for seg in ann.get('segmentation', []):
-                    pts = [(int(seg[i]), int(seg[i + 1])) for i in range(0, len(seg), 2)]
-                    draw.line(pts + [pts[0]], width=5, fill=col)
-                    if tool and cfg.get('show_tool_labels', True):
-                        x, y = pts[0]
-                        draw.text((x, max(y - 10, 0)), tool, font=imgfont, fill=col)
-        img.thumbnail((sz, sz))
-        img.save(thumb)
-        return str(thumb)
+            shutil.copy2(page.path, partial)
+        replace_file(partial, dst)
+    finally:
+        if os.path.exists(partial):
+            try:
+                os.chmod(partial, stat.S_IREAD | stat.S_IWRITE)
+                os.remove(partial)
+            except OSError:
+                pass  # report the original problem instead
 
 
-# ---- Background worker ----
-def build_thumbnails(q, vals, cfg):
-    """Worker thread to collect files and make thumbnails.
+def draw_overlay_and_save(page, dst, partial, cfg):
+    """Write an annotated copy of the page in the format given by dst to the file partial."""
+    file_format = Image.registered_extensions()[os.path.splitext(dst)[1].lower()]
+    with Image.open(page.path) as src:
+        # keep resolution, colour profile and, for JPEG, the compression of the original
+        options = {key: src.info[key] for key in ('dpi', 'exif') if src.info.get(key)}
+        options['icc_profile'] = src.info.get('icc_profile') if src.mode in ('RGB', 'RGBA', 'P') else None
+        if file_format == 'JPEG':
+            tables = getattr(src, 'quantization', None)
+            if tables:
+                options['qtables'] = tables
+                sampling = JpegImagePlugin.get_sampling(src)
+                if sampling != -1:
+                    options['subsampling'] = sampling
+            else:
+                options['quality'] = 95
+            if len(options.get('exif', b'')) > 65533:  # more than Pillow can write
+                del options['exif']
+        elif file_format == 'WEBP' or src.info.get('compression') == 'jpeg':
+            options['quality'] = 95
+        elif file_format == 'TIFF' and src.mode == '1':
+            options['compression'] = 'tiff_lzw'  # fax compression cannot hold colours
+        img = to_rgb(src)
+        font = ImageFont.load_default() if cfg['show_tool_labels'] else None
+        draw_words(img, page.words, annotation_scale(page, img.size), font=font)
+        img.save(partial, format=file_format, **options)
 
-    Progress and completion are reported back via ``q``.
+
+def load_reduced(path, box, cache=None):
+    """Return the image as RGB, reduced to fit into box x box pixels.
+
+    With a cache folder, the reduced image is stored there and reused as long as
+    the original does not change.
     """
-    json_dir = Path(vals['-JSON-'])
-    img_dir = Path(vals['-IMG-'])
-    if not json_dir.exists():
-        show_error(f"JSON folder not found: {json_dir}")
-        q.put(('DONE', []))
-        return
-    if not img_dir.exists():
-        show_error(f"Images folder not found: {img_dir}")
-        q.put(('DONE', []))
-        return
+    stored = None
+    if cache:
+        info = os.stat(path)
+        key = f'{os.path.abspath(path)}|{info.st_mtime_ns}|{info.st_size}|{box}'
+        stored = os.path.join(cache, 'pages', hashlib.sha1(key.encode('utf-8', 'replace')).hexdigest() + '.jpg')
+        try:
+            with Image.open(stored) as img:
+                return img.convert('RGB')
+        except (OSError, SyntaxError):
+            pass  # not cached yet, or damaged
 
-    res = filter_and_collect(
-        json_dir, img_dir,
-        vals['-TOOLS-'], vals['-ORIENTS-'], vals['-COLORS-'], vals['-NO_WORDS-'],
-        float(vals['-MIN_SCORE-']), float(vals['-MIN_AREA-'])
-    )
-    total = len(res)
-    q.put(('TOTAL', total))
-    thumbs_local = []
-    for i, (full, anns) in enumerate(res):
-        thumb = make_thumbnail(full, anns, cfg, vals['-OVERLAY-'])
-        thumbs_local.append((thumb, full, anns))
-        q.put(('PROGRESS', i + 1, total))
-    q.put(('DONE', thumbs_local))
+    with Image.open(path) as src:
+        img = src if src.mode in ('RGB', 'L') else to_rgb(src)
+        img.thumbnail((box, box))  # lets the JPEG decoder skip detail that is not needed
+        img = img.convert('RGB')
+
+    if stored:
+        partial = f'{stored}.{threading.get_ident()}.part'
+        try:
+            os.makedirs(os.path.dirname(stored), exist_ok=True)
+            img.save(partial, format='JPEG', quality=85)
+            os.replace(partial, stored)
+        except OSError:
+            pass  # the cache is optional
+    return img
+
+
+def make_thumbnail(page, box, overlay=False, cache=None):
+    """Return a thumbnail of the page that fits into box, given as (width, height)."""
+    # draw on an image twice as large, so that thin outlines stay visible but do not cover the page
+    img = load_reduced(page.path, max(box) * 2, cache)
+    if overlay and page.words:
+        with Image.open(page.path) as src:
+            full_size = src.size
+        sx, sy = annotation_scale(page, full_size)
+        scale = sx * img.width / full_size[0], sy * img.height / full_size[1]
+        draw_words(img, page.words, scale, width=2 if len(page.words) <= 60 else 1)
+    img.thumbnail(box)
+    return img
+
+
+# ---- Background work ----
+class Job(threading.Thread):
+    """Runs task(job, *args) in the background and reports to the main loop through a queue."""
+
+    def __init__(self, kind, task, *args):
+        super().__init__(daemon=True)
+        self.kind = kind
+        self.task = task
+        self.args = args
+        self.messages = queue.Queue()
+        self.cancelled = threading.Event()
+        self.start()
+
+    def run(self):
+        try:
+            self.messages.put(('DONE', self.task(self, *self.args)))
+        except Exception as err:
+            self.messages.put(('ERROR', f'{type(err).__name__}: {err}'))
+
+    def progress(self, current, total):
+        self.messages.put(('PROGRESS', current, total))
+
+
+SAVE_THREADS = 2  # more threads gain little and need much memory for large scans
+
+
+def save_pages(job, pages, out_dir, overlay, cfg):
+    """Background task: save all pages. Returns the number saved and a list of failures."""
+    os.makedirs(out_dir, exist_ok=True)
+    job.progress(0, len(pages))
+    with ThreadPoolExecutor(SAVE_THREADS) as pool:
+        tasks = {
+            pool.submit(save_page, page, os.path.join(out_dir, name), overlay, cfg): page
+            for page, name in zip(pages, output_names(pages))
+        }
+        for i, _ in enumerate(as_completed(tasks), start=1):
+            job.progress(i, len(pages))
+            if job.cancelled.is_set():
+                pool.shutdown(cancel_futures=True)
+                break
+
+    saved, failures = 0, []
+    for task, page in tasks.items():
+        if task.cancelled():
+            continue
+        err = task.exception()
+        if err:
+            # the full text of a file error contains long paths
+            reason = getattr(err, 'strerror', None) or f'{type(err).__name__}: {err}'
+            failures.append(f'{page.notebook}/{page.name}: {reason}')
+        else:
+            saved += 1
+    return saved, failures
+
+
+# ---- Thumbnail grid ----
+class ThumbnailLoader:
+    """Creates thumbnails in background threads, only for the pages that are currently wanted."""
+
+    def __init__(self, threads):
+        self.finished = queue.Queue()  # (key, image or None if the file cannot be read)
+        self._wanted = []
+        self._active = set()
+        self._changed = threading.Condition()
+        for _ in range(threads):
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def request(self, tasks):
+        """Replace the list of waiting tasks, each given as (key, function, arguments)."""
+        with self._changed:
+            self._wanted = [task for task in tasks if task[0] not in self._active]
+            self._changed.notify_all()
+
+    def _work(self):
+        while True:
+            with self._changed:
+                while not self._wanted:
+                    self._changed.wait()
+                key, function, args = self._wanted.pop(0)
+                self._active.add(key)
+            try:
+                image = function(*args)
+            except Exception:
+                image = None
+            self.finished.put((key, image))
+            with self._changed:
+                self._active.discard(key)
+
+
+class ThumbnailGrid:
+    """Scrollable grid of thumbnails on a canvas.
+
+    Only the visible rows exist as canvas items, so the size of the result does
+    not matter. The number of columns follows the width of the window.
+    """
+    GAP = 4
+    PHOTO_MEMORY = 128_000_000  # bytes of thumbnails kept for scrolling back
+
+    def __init__(self, canvas, ui_scale, on_open, on_hover):
+        self.canvas = canvas
+        self.ui_scale = ui_scale
+        self.on_open = on_open
+        self.on_hover = on_hover
+
+        self.pages = []
+        self.thumb_size = 128  # value of the slider
+        self.overlay = False
+        self.cache = None
+        self.size = 128  # thumbnail size on the screen
+        self.cell = (128, 128)
+        self.columns = 1
+        self.height = 1  # of all rows together
+        self.anchor = 0  # page that stays in view when the window is resized
+        self.selected = None
+        self.accept_clicks = True
+
+        self.photos = OrderedDict()  # page index -> PhotoImage, or None if unreadable
+        self.items = {}  # page index -> canvas items
+        self.version = 0  # increased whenever existing thumbnails become outdated
+        self.loader = ThumbnailLoader(min(4, os.cpu_count() or 1))
+        self._redraw = None
+
+        colors = sg.theme_button_color()
+        style = ttk.Style(canvas)
+        style.configure('Grid.Vertical.TScrollbar', background=colors[1], arrowcolor=colors[0],
+                        troughcolor=sg.theme_slider_color(), arrowsize=round(13 * ui_scale))
+        style.map('Grid.Vertical.TScrollbar', background=[('disabled', sg.theme_slider_color())])
+        self.scrollbar = ttk.Scrollbar(canvas.master, orient='vertical', command=canvas.yview,
+                                       style='Grid.Vertical.TScrollbar')
+        self.scrollbar.pack(side='right', fill='y', before=canvas)
+
+        canvas.configure(yscrollincrement=1, highlightthickness=0, yscrollcommand=self._on_scroll)
+        canvas.bind('<Configure>', lambda e: self.layout())
+        canvas.bind('<Button-1>', self._on_click)
+        canvas.bind('<Motion>', lambda e: self.on_hover(self.index_at(e.x, e.y)))
+        canvas.bind('<Leave>', lambda e: self.on_hover(None))
+        canvas.bind('<MouseWheel>', lambda e: self.scroll_rows(-e.delta / 120))
+        canvas.bind('<Button-4>', lambda e: self.scroll_rows(-1))  # mouse wheel on Linux
+        canvas.bind('<Button-5>', lambda e: self.scroll_rows(1))
+        canvas.bind('<Up>', lambda e: self.scroll_rows(-1))
+        canvas.bind('<Down>', lambda e: self.scroll_rows(1))
+        canvas.bind('<Prior>', lambda e: canvas.yview_scroll(-1, 'pages'))
+        canvas.bind('<Next>', lambda e: canvas.yview_scroll(1, 'pages'))
+        canvas.bind('<Home>', lambda e: canvas.yview_moveto(0))
+        canvas.bind('<End>', lambda e: canvas.yview_moveto(1))
+        self._timer = canvas.after(50, self._collect)
+
+    # -- content --
+    def show(self, pages):
+        """Show a new list of pages, starting at the top."""
+        self.pages = pages
+        self.selected = None
+        self.anchor = 0
+        self._reset()
+        self.layout()
+
+    def configure(self, thumb_size, overlay, cache):
+        """Apply display settings; the page in view stays in view."""
+        if (thumb_size, overlay, cache) == (self.thumb_size, self.overlay, self.cache):
+            return
+        self.thumb_size, self.overlay, self.cache = thumb_size, overlay, cache
+        self._reset()
+        self.layout()
+
+    def select(self, index):
+        """Mark a page and make sure that it is visible."""
+        self.selected = index
+        row = index // self.columns * self.cell[1]
+        top, height = self.canvas.canvasy(0), self.canvas.winfo_height()
+        if row < top or row + self.cell[1] > top + height:
+            self.canvas.yview_moveto(row / self.height)
+        self._clear_items()
+        self.draw_soon()
+
+    def close(self):
+        self.canvas.after_cancel(self._timer)
+        self.loader.request([])
+
+    def _reset(self):
+        self.version += 1
+        self.photos.clear()
+        self.size = round(self.thumb_size * self.ui_scale)
+        # use the page shape to avoid gaps between narrow pages
+        ratios = [page.width / page.height if page.width > 0 and page.height > 0 else 1 for page in self.pages]
+        width = max((min(1, r) for r in ratios), default=1)
+        height = max((min(1, 1 / r) for r in ratios), default=1)
+        self.cell = math.ceil(self.size * width) + self.GAP, math.ceil(self.size * height) + self.GAP
+
+    # -- geometry --
+    def layout(self):
+        """Arrange the columns for the current width, keeping the anchor page in the top row."""
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        self.columns = max(1, width // self.cell[0])
+        rows = math.ceil(len(self.pages) / self.columns)
+        self.height = max(height, rows * self.cell[1])
+        self._clear_items()
+        self.canvas.configure(scrollregion=(0, 0, width, self.height))
+        self.canvas.yview_moveto(self.anchor // self.columns * self.cell[1] / self.height)
+        self.draw_soon()
+
+    def scroll_rows(self, rows):
+        self.canvas.yview_scroll(round(rows * self.cell[1] / 2), 'units')
+
+    def index_at(self, x, y):
+        """Page index at a window position, or None."""
+        column = int(x * self.columns / max(1, self.canvas.winfo_width()))
+        index = int(self.canvas.canvasy(y) // self.cell[1]) * self.columns + column
+        return index if 0 <= index < len(self.pages) and column < self.columns else None
+
+    # -- events --
+    def _on_scroll(self, first, last):
+        self.scrollbar.set(first, last)
+        self.draw_soon()
+
+    def _on_click(self, event):
+        self.canvas.focus_set()
+        index = self.index_at(event.x, event.y)
+        if index is not None and self.accept_clicks:
+            self.accept_clicks = False  # until the preview is closed; ignores double clicks
+            self.on_open(self.pages, index)
+
+    # -- drawing --
+    def draw_soon(self):
+        if self._redraw is None:
+            self._redraw = self.canvas.after_idle(self._draw)
+
+    def _clear_items(self):
+        self.canvas.delete('all')
+        self.items.clear()
+
+    def _draw(self):
+        self._redraw = None
+        top, height = self.canvas.canvasy(0), self.canvas.winfo_height()
+        first = max(0, int(top // self.cell[1]) * self.columns)
+        last = min(len(self.pages), (int((top + height) // self.cell[1]) + 1) * self.columns)
+        if not first <= self.anchor < first + self.columns:
+            self.anchor = first
+        for index in [i for i in self.items if not first <= i < last]:
+            self.canvas.delete(*self.items.pop(index))
+        for index in range(first, last):
+            if index not in self.items:
+                self._draw_cell(index)
+
+        # scrolling moves another page under the mouse
+        x, y = self.canvas.winfo_pointerxy()
+        if self.canvas.winfo_containing(x, y) is self.canvas:
+            self.on_hover(self.index_at(x - self.canvas.winfo_rootx(), y - self.canvas.winfo_rooty()))
+
+        # load the visible rows first, then one screen below and above
+        screen = last - first
+        order = [*range(first, last), *range(last, min(len(self.pages), last + screen)),
+                 *range(max(0, first - screen), first)]
+        box = self.cell[0] - self.GAP, self.cell[1] - self.GAP
+        self.loader.request([
+            ((self.version, i), make_thumbnail, (self.pages[i], box, self.overlay, self.cache))
+            for i in order if i not in self.photos])
+
+        limit = max(4 * screen, self.PHOTO_MEMORY // (4 * self.size ** 2))
+        while len(self.photos) > limit:
+            self.photos.popitem(last=False)
+
+    def _draw_cell(self, index):
+        row, column = divmod(index, self.columns)
+        pitch = self.canvas.winfo_width() / self.columns
+        x, y = (column + 0.5) * pitch, (row + 0.5) * self.cell[1]
+        w, h = (self.cell[0] - self.GAP) / 2, (self.cell[1] - self.GAP) / 2
+        photo = self.photos.get(index)
+        items = []
+        if photo:
+            self.photos.move_to_end(index)
+            w, h = photo.width() / 2, photo.height() / 2
+            items.append(self.canvas.create_image(x, y, image=photo))
+        else:
+            text = 'Cannot open\n' + self.pages[index].name if index in self.photos else ''
+            color = sg.theme_text_color()
+            items.append(self.canvas.create_rectangle(x - w, y - h, x + w, y + h, outline=color, dash=(2, 4)))
+            items.append(self.canvas.create_text(x, y, text=text, fill=color, width=2 * w, justify='center'))
+        if index == self.selected:
+            items.append(self.canvas.create_rectangle(x - w, y - h, x + w, y + h, outline='#ffb000', width=3))
+        self.items[index] = items
+
+    def _collect(self):
+        """Take finished thumbnails from the loader, for at most 15 ms at a time."""
+        deadline = time.perf_counter() + 0.015
+        try:
+            while time.perf_counter() < deadline:
+                (version, index), image = self.loader.finished.get_nowait()
+                if version != self.version:
+                    continue
+                self.photos[index] = ImageTk.PhotoImage(image, master=self.canvas) if image else None
+                if index in self.items:
+                    self.canvas.delete(*self.items.pop(index))
+                    self._draw_cell(index)
+        except queue.Empty:
+            pass
+        self._timer = self.canvas.after(30, self._collect)
+
+
+# ---- Preview ----
+class PreviewCanvas:
+    """Shows one page fitted to the window, with zooming and moving."""
+
+    def __init__(self, canvas, ui_scale):
+        self.canvas = canvas
+        self.font_size = round(12 * ui_scale)
+        self.page = self.image = self.photo = None
+        self.message = ''
+        self.zoom = 1.0  # 1 = whole page visible
+        self.center = 0.5, 0.5  # part of the page in the middle of the window
+        self.drag = None
+        self._redraw = None
+
+        canvas.bind('<Configure>', lambda e: self.draw_soon())
+        canvas.bind('<MouseWheel>', lambda e: self.zoom_at(e.x, e.y, 1.25 ** (e.delta / 120)))
+        canvas.bind('<Button-4>', lambda e: self.zoom_at(e.x, e.y, 1.25))
+        canvas.bind('<Button-5>', lambda e: self.zoom_at(e.x, e.y, 1 / 1.25))
+        canvas.bind('<Button-1>', lambda e: setattr(self, 'drag', (e.x, e.y)))
+        canvas.bind('<B1-Motion>', self._on_drag)
+        canvas.bind('<Double-Button-1>', lambda e: self.fit())
+
+    def show(self, page, overlay, show_labels):
+        self.page, self.overlay, self.show_labels = page, overlay, show_labels
+        try:
+            with Image.open(page.path) as src:
+                self.image = to_rgb(src).copy()
+        except Exception as err:
+            self.image = None
+            self.message = f'This image cannot be opened.\n{type(err).__name__}: {err}'
+        self.fit()
+
+    def fit(self):
+        self.zoom, self.center = 1.0, (0.5, 0.5)
+        self.draw_soon()
+
+    def scale(self):
+        """Screen pixels per image pixel."""
+        fit = min(self.canvas.winfo_width() / self.image.width, self.canvas.winfo_height() / self.image.height, 1.0)
+        return fit * self.zoom
+
+    def zoom_at(self, x, y, factor):
+        """Zoom while keeping the point under the mouse in place."""
+        if not self.image:
+            return
+        dx, dy = x - self.canvas.winfo_width() / 2, y - self.canvas.winfo_height() / 2
+        before = self.scale()
+        # up to four screen pixels per image pixel
+        self.zoom = min(max(self.zoom * factor, 1.0), max(1.0, 4 * self.zoom / before))
+        shift = 1 / before - 1 / self.scale()
+        self.center = (self.center[0] + dx * shift / self.image.width,
+                       self.center[1] + dy * shift / self.image.height)
+        self.draw_soon()
+
+    def _on_drag(self, event):
+        if not self.image or not self.drag:
+            return
+        scale = self.scale()
+        self.center = (self.center[0] - (event.x - self.drag[0]) / scale / self.image.width,
+                       self.center[1] - (event.y - self.drag[1]) / scale / self.image.height)
+        self.drag = event.x, event.y
+        self.draw_soon()
+
+    def draw_soon(self):
+        if self._redraw is None:
+            self._redraw = self.canvas.after_idle(self.draw)
+
+    def draw(self):
+        self._redraw = None
+        self.canvas.delete('all')
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if not self.image:
+            self.canvas.create_text(width / 2, height / 2, text=self.message, fill=sg.theme_text_color(),
+                                    width=width * 0.9, justify='center')
+            return
+
+        # visible part of the page, in image pixels
+        scale = self.scale()
+        box, center = [], []
+        for size, view, middle in ((self.image.width, width, self.center[0]),
+                                   (self.image.height, height, self.center[1])):
+            half = min(view / scale, size) / 2
+            middle = min(max(middle * size, half), size - half)
+            box.append((middle - half, middle + half))
+            center.append(middle / size)
+        self.center = tuple(center)
+        (left, right), (top, bottom) = box
+
+        shown = self.image.resize(
+            (max(1, round((right - left) * scale)), max(1, round((bottom - top) * scale))),
+            Image.BICUBIC if scale > 1 else Image.LANCZOS, box=(left, top, right, bottom), reducing_gap=2.0)
+        if self.overlay:
+            # drawn at screen size, so outlines and labels stay readable on large scans
+            sx, sy = annotation_scale(self.page, self.image.size)
+            draw_words(shown, self.page.words, (sx * scale, sy * scale), (left * scale, top * scale), width=2,
+                       font=label_font(self.font_size) if self.show_labels else None,
+                       label_height=self.font_size + 2)
+        self.photo = ImageTk.PhotoImage(shown, master=self.canvas)
+        self.canvas.create_image(width / 2, height / 2, image=self.photo)
+
+
+def label_font(size):
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:  # Pillow before 10.1
+        return ImageFont.load_default()
 
 
 # ---- Main GUI ----
-def main():
-    cfg = load_config()
-    GLOBAL_CFG.update(cfg)
+FILTER_KEYS = ('-TOOLS-', '-ORIENTS-', '-COLORS-', '-NO_WORDS-', '-MIN_SCORE-', '-MIN_AREA-')
 
-    current_json_folder = cfg.get('json_folder', '')
+HELP_TEXT = """Usage:
+• Pick JSON & image folders. Each JSON file needs a folder with the same name in Images Root.
+• Select visual properties. An empty selection means no restriction. Pages without text are only shown with \
+'No-text', which ignores the selected properties.
+• Filter & Show displays the matching pages as thumbnails.
+• Click a thumbnail for a preview. There, use the arrow keys for the next or previous page, the mouse wheel to zoom, \
+drag to move, double-click to fit the page and Esc to close.
+• Save results copies the pages shown to a new folder in Output Folder, or to 'output' next to ScriptSight if that \
+field is empty. With 'Overlay predictions', the matching words are drawn onto the copies.
 
+Text colours are sorted into six groups. Yellow and olive tones count as green, and brown can be red or green."""
+
+ABOUT_TEXT = ('ScriptSight\n'
+              'Experimental beta version\n'
+              '© 2025 Dr. Hussein Mohammed\n'
+              'VMA lab at the CSMC')
+
+HELP_SCORE_TEXT = ('Set the minimum word-detection confidence required for the results to be considered. This number '
+                   'represents the model confidence score.')
+
+HELP_AREA_TEXT = ('Set the minimum word size, as a ratio of the area of the largest word on the page that matches the '
+                  'selected properties. Smaller words are not drawn by "Overlay predictions". This does not change '
+                  'which pages are shown.')
+
+
+def enable_dpi_awareness():
+    """Let Windows show the window sharp instead of enlarging it on high-resolution screens."""
+    if sys.platform == 'win32':
+        try:
+            ctypes.OleDLL('shcore').SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+
+
+def screen_area(window):
+    """Position and size available to a window on the monitor of the given window.
+
+    Returns left, top, width and height, without the taskbar and a title bar.
+    """
+    root = window.TKroot
+    left, top, right, bottom = 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+    if sys.platform == 'win32':
+        user32 = ctypes.WinDLL('user32')
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        monitor = user32.MonitorFromWindow(ctypes.c_void_p(int(root.wm_frame(), 16)), 2)  # 2 = nearest
+        info = (ctypes.c_long * 10)(40)  # MONITORINFO: its size, monitor (4 values), work area (4), flags
+        if user32.GetMonitorInfoW(ctypes.c_void_p(monitor), info):
+            left, top, right, bottom = info[5:9]
+    title_bar = round(root.winfo_fpixels('1i') * 0.35)
+    return left, top, right - left, bottom - top - title_bar
+
+
+def place_window(window, width, height, parent=None):
+    """Centre a window on the monitor of its parent, and make it fit there."""
+    left, top, max_width, max_height = screen_area(parent or window)
+    width, height = min(width, max_width), min(height, max_height)
+    window.TKroot.geometry(f'{width}x{height}+{left + (max_width - width) // 2}+{top + (max_height - height) // 3}')
+
+
+def show_message(title, text, buttons=('OK',), parent=None):
+    """Show a message and return the button that was clicked (None if closed otherwise)."""
+    layout = [[sg.Text(text, size=(80, None) if len(text) > 80 else (None, None))],
+              [sg.Button(b, bind_return_key=(b == buttons[0])) for b in buttons]]
+    window = sg.Window(title, layout, modal=True, finalize=True)
+    if parent:
+        place_window(window, window.TKroot.winfo_reqwidth(), window.TKroot.winfo_reqheight(), parent)
+    window.bind('<Escape>', '-ESC-')
+    window[buttons[0]].Widget.focus_force()  # the button that Enter activates
+    event, _ = window.read()
+    window.close()
+    return event if event in buttons else None
+
+
+def build_window(cfg):
+    def heading(text):
+        return [sg.Text(text, font=('Any', 13, 'bold'), pad=((0, 0), (3, 3)))]
+
+    def folder_row(label, value, key):
+        return [sg.Text(label, size=(12, 1)), sg.Input(value, key=key, expand_x=True), sg.FolderBrowse(target=key)]
+
+    def property_list(label, key, rows, values=()):
+        return [sg.Text(label, size=(16, 1)),
+                sg.Listbox(values=list(values), select_mode='multiple', size=(20, rows), key=key),
+                sg.Text('', size=(4, 1))]
+
+    def ratio_slider(label, value, key, help_key):
+        return [sg.Text(label, size=(14, 1)),
+                sg.Slider((0.0, 1.0), value, resolution=0.05, orientation='h', size=(20, 15), key=key),
+                sg.Button('?', key=help_key, tooltip=f'What does {label} do?')]
+
+    filters = [
+        heading('Select Paths'),
+        folder_row('JSON Folder:', cfg['json_folder'], '-JSON-'),
+        folder_row('Images Root:', cfg['img_folder'], '-IMG-'),
+        folder_row('Output Folder:', cfg['out_folder'], '-OUT-'),
+        [sg.HorizontalSeparator()],
+        heading('Select Properties'),
+        property_list('Writing Implement', '-TOOLS-', 3) + [
+            sg.Checkbox('No-text', key='-NO_WORDS-', tooltip='Show only pages without text'),
+            sg.Checkbox('Overlay predictions', key='-OVERLAY-', tooltip='Draw the matching words onto the pages'),
+            sg.Button('Clear selection', tooltip='Reset all properties')],
+        property_list('Text Orientation', '-ORIENTS-', 3)
+        + ratio_slider('Min. confidence', cfg['min_score'], '-MIN_SCORE-', '-HELP_SCORE-'),
+        property_list('Text Colour', '-COLORS-', 6, cfg['basic_colors'])
+        + ratio_slider('Min. word size', cfg['min_area'], '-MIN_AREA-', '-HELP_AREA-'),
+        [sg.HorizontalSeparator()],
+    ]
     layout = [
-        [sg.Text(
-            'Select Paths',
-            font=('Any', 13, 'bold'),  # make it stand out
-            pad=((0, 0), (3, 3)),  # add some vertical space
-            justification='left',
-            expand_x=False  # span the full window width
-        )],
-        [sg.Text('JSON Folder:'), sg.Input(cfg['json_folder'], key='-JSON-', enable_events=True),
-         sg.FolderBrowse(target='-JSON-')],
-        [sg.Text('Images Root:'), sg.Input(cfg['img_folder'], key='-IMG-', enable_events=True),
-         sg.FolderBrowse(target='-IMG-')],
-        [sg.Text('Output Folder:'), sg.Input(cfg['out_folder'], key='-OUT-'), sg.FolderBrowse(target='-OUT-')],
-
-        [sg.HorizontalSeparator()],
-
-        [sg.Text(
-            'Select Properties',
-            font=('Any', 13, 'bold'),  # make it stand out
-            pad=((0, 0), (3, 3)),  # add some vertical space
-            justification='left',
-            expand_x=False  # span the full window width
-        )],
-        [sg.Text('Writing Implement'), sg.Listbox(values=[], select_mode='multiple', size=(20, 3), key='-TOOLS-'),
-         sg.Text('', size=(10, 2)), sg.Checkbox('No-text', key='-NO_WORDS-'),
-         sg.Checkbox('Overlay predictions', key='-OVERLAY-')],
-        [sg.Text('Text Orientation'), sg.Text('', size=(0, 2)),
-         sg.Listbox(values=[], select_mode='multiple', size=(20, 3), key='-ORIENTS-'), sg.Text('', size=(10, 0)),
-         sg.Text('Min. confidence'),
-         sg.Slider((0.0, 1.0), cfg['min_score'], resolution=0.05, orientation='h', size=(20, 15), key='-MIN_SCORE-'),
-         sg.Button('?', key='-HELP_SCORE-', tooltip='What does Min score do?'), ],
-        [sg.Text('Text Colour'), sg.Text('', size=(3, 0)),
-         sg.Listbox(values=[], select_mode='multiple', size=(20, 5), key='-COLORS-'), sg.Text('', size=(11, 0)),
-         sg.Text('Min. word size'),
-         sg.Slider((0.0, 1.0), cfg['min_area'], resolution=0.05, orientation='h', size=(20, 15), key='-MIN_AREA-'),
-         sg.Button('?', key='-HELP_AREA-', tooltip='What does Min area do?'), ],
-
-        [sg.HorizontalSeparator()],
-
-        [sg.Text(
-            'Change Settings',
-            font=('Any', 13, 'bold'),  # make it stand out
-            pad=((0, 0), (3, 3)),  # add some vertical space
-            justification='left',
-            expand_x=False  # span the full window width
-        )],
-        [sg.Checkbox('Enable cache', key='-CACHE-', default=cfg['cache_enabled']), sg.Text('Thumb size'),
+        [sg.pin(sg.Column(filters, key='-FILTERS-', pad=(0, 0), expand_x=True), expand_x=True)],
+        heading('Change Settings'),
+        [sg.Checkbox('Enable cache', key='-CACHE-', default=cfg['cache_enabled'],
+                     tooltip='Keep thumbnails on disk, so that they load faster next time'),
+         sg.Text('Thumb size'),
          sg.Slider((64, 256), cfg['thumb_size'], orientation='h', size=(20, 15), key='-SLIDER-'),
-         sg.Button('Filter & Show'),
+         sg.Button('Filter & Show', bind_return_key=True),
          sg.Button('Save results'),
 
-         # spacer to push the next three buttons to the right
-         sg.Text('', size=(6, 1)),
-
-         # app-level controls
+         # app-level controls, on the right
+         sg.Push(),
          sg.Button('Exit'),
          sg.Button('Help'),
-         sg.Button('About')
-         ],
-
+         sg.Button('About')],
         [sg.HorizontalSeparator()],
-        [sg.Column(
-            [[]],
-            scrollable=True,
-            vertical_scroll_only=True,
-            size=(800, 400),
-            key='-THUMB_COL-',
-            pad=(0, 0),  # ← no outer padding
-            element_justification='left'  # ← force children to the left
-        )],
-
-        [sg.ProgressBar(1, orientation='h', size=(40, 10), key='-PROG-'), sg.Text('0/0', key='-PCT-')]
+        [sg.Button('Hide filters', key='-TOGGLE-', tooltip='Show or hide the folders and properties'),
+         sg.Text('', key='-STATUS-', expand_x=True)],
+        [sg.Canvas(key='-THUMB_COL-', size=(800, 100), pad=(0, 0), background_color=sg.theme_background_color(),
+                   expand_x=True, expand_y=True)],
+        [sg.ProgressBar(1, orientation='h', size=(30, 10), key='-PROG-'),
+         sg.Text('', size=(12, 1), key='-PCT-'),
+         sg.Button('Stop', disabled=True, tooltip='Stop filtering or saving'),
+         sg.Text('', key='-HOVER-', expand_x=True)],
     ]
-
-    window = sg.Window('ScriptSight', layout, resizable=False, finalize=True)
-
-    # initial populate of filters
-    if cfg['json_folder'] and cfg['img_folder'] and Path(cfg['json_folder']).exists():
-        t, o, c = gather_properties(cfg['json_folder'])
-        window['-TOOLS-'].update(values=t)
-        window['-ORIENTS-'].update(values=o)
-        # window['-COLORS-'].update(values=c)
-
-        # ignore the JSON’s colours and use your full master list
-        final_colors = cfg.get('basic_colors', ['black', 'grey', 'white', 'red', 'green', 'blue'])
-        window['-COLORS-'].update(values=final_colors)
-
-    thumbs = []
-    key_to_thumb = {}
-    worker_q = None
-    worker_thread = None
-    total = 0
-
-    while True:
-        event, vals = window.read(timeout=100)
-
-        # handle background worker updates
-        if worker_q is not None:
-            try:
-                while True:
-                    msg = worker_q.get_nowait()
-                    kind = msg[0]
-                    if kind == 'TOTAL':
-                        total = msg[1]
-                        window['-PROG-'].update(current_count=0, max=total)
-                        window['-PCT-'].update(f"0/{total}")
-                    elif kind == 'PROGRESS':
-                        current, total = msg[1], msg[2]
-                        window['-PROG-'].update(current_count=current)
-                        window['-PCT-'].update(f"{current}/{total}")
-                    elif kind == 'DONE':
-                        thumbs = msg[1]
-                        key_to_thumb = {}
-
-                        container = window['-THUMB_COL-'].Widget
-                        canvas = next(w for w in container.winfo_children() if w.winfo_class() == 'Canvas')
-                        canvas.update_idletasks()
-                        canvas_width = canvas.winfo_width()
-
-                        pad = 2
-                        thumb_size = cfg['thumb_size']
-                        cols = max(1, (canvas_width + pad) // (thumb_size + pad * 2))
-
-                        rows = []
-                        for idx, (thumb, full, anns) in enumerate(thumbs):
-                            if idx % cols == 0:
-                                rows.append([])
-                            unique_key = f"IMG_{idx}_{uuid.uuid4().hex}"
-                            key_to_thumb[unique_key] = (full, anns)
-                            rows[-1].append(
-                                sg.Image(
-                                    filename=thumb,
-                                    key=unique_key,
-                                    enable_events=True,
-                                    pad=(2, 2)
-                                )
-                            )
-
-                        thumb_col = window['-THUMB_COL-']
-                        container = thumb_col.Widget
-                        canvas = next(w for w in container.winfo_children() if w.winfo_class() == 'Canvas')
-                        frames = [w for w in canvas.winfo_children() if w.winfo_class() == 'Frame']
-                        if frames:
-                            first = frames[0]
-                            for child in first.winfo_children():
-                                child.destroy()
-                            for extra in frames[1:]:
-                                extra.destroy()
-
-                        window.extend_layout(thumb_col, rows)
-                        window.refresh()
-                        canvas.configure(scrollregion=canvas.bbox("all"))
-
-                        worker_q = None
-                        worker_thread = None
-                        break
-            except queue.Empty:
-                pass
-
-        if event == sg.TIMEOUT_KEY:
-            continue
-
-        if event in (sg.WIN_CLOSED, 'Exit'):
-            cfg.update({
-                'json_folder': vals['-JSON-'],
-                'img_folder': vals['-IMG-'],
-                'out_folder': vals['-OUT-']
-            })
-            save_config(cfg)
-            break
-
-        if event in ('-JSON-', '-IMG-') and vals['-JSON-'] and vals['-IMG-']:
-            if vals['-JSON-'] != current_json_folder:
-                clear_annotation_cache()
-                current_json_folder = vals['-JSON-']
-            t, o, c = gather_properties(vals['-JSON-'])
-            window['-TOOLS-'].update(values=t)
-            window['-ORIENTS-'].update(values=o)
-            # window['-COLORS-'].update(values=c)
-
-            # ignore the JSON’s colours and use your full master list
-            final_colors = list(dict.fromkeys(parent.get(n, n) for n in centers))
-            window['-COLORS-'].update(values=final_colors)
-
-        if event == 'Filter & Show':
-            if vals['-JSON-'] != current_json_folder:
-                clear_annotation_cache()
-                current_json_folder = vals['-JSON-']
-            # remember current selections
-            sel_tools = vals['-TOOLS-']
-            sel_orients = vals['-ORIENTS-']
-            sel_colors = vals['-COLORS-']
-
-            # reset mapping
-            key_to_thumb = {}
-            # refresh filters & settings
-            tools, orients, colors = gather_properties(vals['-JSON-'])
-
-            window['-TOOLS-'].update(
-                values=tools,
-                set_to_index=[tools.index(t) for t in sel_tools if t in tools]
-            )
-            window['-ORIENTS-'].update(
-                values=orients,
-                set_to_index=[orients.index(o) for o in sel_orients if o in orients]
-            )
-
-            # ignore the JSON’s colours and use your full master list
-            final_colors = list(dict.fromkeys(parent.get(n, n) for n in centers))
-            window['-COLORS-'].update(
-                values=final_colors,
-                set_to_index=[final_colors.index(c) for c in sel_colors if c in final_colors]
-            )
-
-            cfg['cache_enabled'] = vals['-CACHE-']
-            cfg['thumb_size'] = int(vals['-SLIDER-'])
-            cfg['min_score'] = float(vals['-MIN_SCORE-'])
-
-            # store the ratio, then compute real area threshold:
-            ratio = float(vals['-MIN_AREA-'])
-            cfg['min_area'] = ratio
-
-            save_config(cfg)
-
-            # ── build a dynamic thumb_cache subdirectory based on filters + date ─────────
-            subdir_name = build_filter_subdir(vals)
-            cfg['cache_folder'] = str(SCRIPT_DIR / '.thumb_cache' / subdir_name)
-
-            # make sure that folder exists
-            Path(cfg['cache_folder']).mkdir(parents=True, exist_ok=True)
-            worker_q = queue.Queue()
-            worker_thread = threading.Thread(
-                target=build_thumbnails,
-                args=(worker_q, vals.copy(), cfg.copy()),
-                daemon=True,
-            )
-            worker_thread.start()
-
-        elif event == 'Save results':
-            # nothing to do if no thumbnails
-            if not thumbs:
-                show_error('Nothing to copy')
-                continue
-
-            # ── initialize save-progress bar ─────────────────────────────
-            total = len(thumbs)
-            window['-PROG-'].update(current_count=0, max=total)
-            window['-PCT-'].update(f"0/{total}")
-            window.refresh()
-
-            # choose either the user-picked folder or fallback to SCRIPT_DIR/output
-            # out_dir = Path(vals['-OUT-']) if vals['-OUT-'] else (SCRIPT_DIR / 'output')
-            # out_dir.mkdir(parents=True, exist_ok=True)
-
-            # ── build a dynamic subdirectory name based on filters + date ─────────
-            subdir_name = build_filter_subdir(vals)
-
-            # choose base output folder (user-picked or default), then append our subdir
-            base_out = Path(vals['-OUT-']) if vals['-OUT-'] else (SCRIPT_DIR / 'output')
-            out_dir = base_out / subdir_name
-            out_dir.mkdir(parents=True, exist_ok=True)
-
-            # copy every image in thumbs into our stable folder
-            for i, (_, full, anns) in enumerate(thumbs):
-                dst = out_dir / Path(full).name
-                if vals['-OVERLAY-']:
-                    draw_overlay_and_save(full, dst, anns, cfg)
-
-                else:
-                    shutil.copy2(full, dst)
-
-                # ── update save-progress bar ─────────────────────────────
-                window['-PROG-'].update(current_count=i + 1)
-                window['-PCT-'].update(f"{i + 1}/{total}")
-                window.refresh()
-
-            show_error('Done copying images!')
-
-        elif event == 'Help':
-            sg.popup(
-                'Usage:\n• Pick JSON & image folders\n• Select visual properties\n• Filter & Show thumbnails\n• Save results …',
-                title='Help')
-
-        elif event == 'About':
-            sg.popup(
-                'ScriptSight\n'
-                'Experimental beta version\n'
-                '© 2025 Dr. Hussein Mohammed\n'
-                'VMA lab at the CSMC',
-                title='About'
-            )
-
-        elif event == '-HELP_SCORE-':
-            sg.popup(
-                "Set the minimum word-detection confidence required for the results to be considered. This number "
-                "represents the model confidence score.",
-                title="Help: Min. confidence"
-            )
-        elif event == '-HELP_AREA-':
-            sg.popup(
-                "Set the minimum word size required for the results to be considered. This number represents the "
-                "ratio of the area covered by each word to the area of the largest word in that image.",
-                title="Help: Min. word size"
-            )
+    window = sg.Window('ScriptSight', layout, resizable=True, finalize=True)
+    for key in ('-STATUS-', '-HOVER-'):
+        window[key].Widget.configure(wraplength=0)
+    # if the screen is small, shorten the thumbnails and not the row below them
+    window['-PROG-'].ParentRowFrame.pack(side='bottom', fill='x', before=window['-THUMB_COL-'].ParentRowFrame)
+    return window
 
 
-        elif event in key_to_thumb:
-            full, anns = key_to_thumb[event]
+class App:
+    def __init__(self):
+        self.cfg, note = load_config()
+        GLOBAL_CFG.update(self.cfg)
+        enable_dpi_awareness()
+        self.window = build_window(self.cfg)
+        # 1.0 at 100 % display scaling, 1.5 at 150 %
+        self.ui_scale = max(1.0, round(self.window.TKroot.winfo_fpixels('1i') / 96, 2))
+        for key in ('-MIN_SCORE-', '-MIN_AREA-', '-SLIDER-'):
+            self.window[key].Widget.configure(width=round(15 * self.ui_scale), sliderlength=round(30 * self.ui_scale))
+        self.texts = {}  # latest text of the status fields
+        self.grid = ThumbnailGrid(
+            self.window['-THUMB_COL-'].Widget, self.ui_scale,
+            on_open=lambda pages, index: self.window.write_event_value('-OPEN-', (pages, index)),
+            on_hover=self.show_page_name)
+        self.fit_to_screen()
 
-            # obtain the base image, optionally with overlay drawn in memory
-            if vals['-OVERLAY-']:
-                base_img = draw_overlay_and_save(full, anns=anns, cfg=cfg, return_image=True)
-            else:
-                with Image.open(full) as img:
-                    base_img = img.convert('RGB')
+        self.vals = {}  # latest values of all controls
+        self.job = None
+        self.json_folder = ''  # the folder whose properties are listed
+        self.typed = (self.cfg['json_folder'], 0.0)  # content of the JSON field and time of its last change
+        self.result_vals = None  # control values that produced the pages in the grid
+        self.result_text = ''
+        self.problems = []  # already reported to the user
+        self.preview = None
+        self.message_open = False
+        self.close_requested = False
+        # the library can miss a click on X while it is busy, so handle it here
+        self.window.TKroot.protocol('WM_DELETE_WINDOW', self.on_close)
 
-            # resize for screen
-            screen_w = window.TKroot.winfo_screenwidth()
-            screen_h = window.TKroot.winfo_screenheight()
-            max_w, max_h = int(screen_w * 0.9), int(screen_h * 0.9)
-            ratio = min(max_w / base_img.width, max_h / base_img.height, 1.0)
+        if note:
+            self.message('Settings', note)
 
-            if ratio < 1.0:
-                preview_img = base_img.resize((int(base_img.width * ratio), int(base_img.height * ratio)),
-                                              resample=Image.LANCZOS)
-            else:
-                preview_img = base_img.copy()
+    def fit_to_screen(self):
+        self.grid.canvas.configure(height=round(100 * self.ui_scale))
+        min_width, min_height = self.limit_size()
+        width, height = self.cfg['window_size'] or (0, round(900 * self.ui_scale))
+        place_window(self.window, max(width, min_width), max(height, min_height))
 
-            # display in a modal window
-            buf = io.BytesIO()
-            preview_img.save(buf, format='PNG')
-            buf.seek(0)
-            img_data = buf.getvalue()
-            x = (screen_w - preview_img.width) // 2
-            y = (screen_h - preview_img.height) // 2
-            layout = [[sg.Image(data=img_data)], [sg.Button('Close')]]
-            preview = sg.Window(f"Preview {Path(full).name}",
-                                layout,
-                                resizable=True,
-                                finalize=True,
-                                location=(x, y))
-            while True:
-                e, _ = preview.read()
-                if e in (sg.WIN_CLOSED, 'Close'):
+    def limit_size(self):
+        """Do not let the window become smaller than its controls. Returns this size."""
+        root = self.window.TKroot
+        root.update_idletasks()
+        _, _, max_width, max_height = screen_area(self.window)
+        width, height = min(root.winfo_reqwidth(), max_width), min(root.winfo_reqheight(), max_height)
+        root.minsize(width, height)
+        return width, height
+
+    # -- main loop --
+    def run(self):
+        actions = {
+            'Filter & Show': self.start_filter,
+            'Save results': self.start_save,
+            'Stop': self.stop_job,
+            'Clear selection': self.clear_selection,
+            '-TOGGLE-': self.toggle_filters,
+            'Help': lambda: self.message('Help', HELP_TEXT),
+            'About': lambda: self.message('About', ABOUT_TEXT),
+            '-HELP_SCORE-': lambda: self.message('Help: Min. confidence', HELP_SCORE_TEXT),
+            '-HELP_AREA-': lambda: self.message('Help: Min. word size', HELP_AREA_TEXT),
+        }
+        while True:
+            event, vals = self.window.read(timeout=100)
+            if event == sg.WIN_CLOSED:
+                break
+            self.vals = vals
+            if event == '-OPEN-':
+                pages, index = vals['-OPEN-']
+                if pages is self.grid.pages:  # not replaced by a new result in the meantime
+                    self.open_preview(index)
+                self.grid.accept_clicks = True
+            elif event == 'Exit' or self.close_requested:
+                self.close_requested = False
+                if self.confirm_exit():
                     break
-            preview.close()
+            elif event in actions and not self.window[event].Disabled:  # a click may arrive late
+                actions[event]()
+            self.follow_job()
+            self.follow_controls()
 
-    window.close()
+        self.grid.close()
+        if self.vals:
+            self.store_settings()
+        if self.job:
+            self.job.cancelled.set()
+            self.job.join(3)  # let a page that is being saved finish
+        self.window.close()
+
+    def on_close(self):
+        """Called when the X button of the main window is clicked."""
+        if not self.message_open:
+            self.close_requested = True
+            if self.preview:
+                self.preview['Close'].click()
+
+    def confirm_exit(self):
+        if self.job and self.job.kind == 'save':
+            return self.message('Exit', 'Saving is not finished yet. Stop saving and exit?',
+                                ('Stop and exit', 'Continue saving')) == 'Stop and exit'
+        return True
+
+    def message(self, title, text, buttons=('OK',)):
+        self.message_open = True
+        try:
+            return show_message(title, text, buttons, self.window)
+        finally:
+            self.message_open = False
+
+    def set_text(self, key, text):
+        if self.texts.get(key) != text:
+            self.texts[key] = text
+            self.window[key].update(text)
+
+    def store_settings(self):
+        root = self.window.TKroot
+        self.cfg.update({
+            'json_folder': clean_path(self.vals['-JSON-']),
+            'img_folder': clean_path(self.vals['-IMG-']),
+            'out_folder': clean_path(self.vals['-OUT-']),
+            'cache_enabled': self.vals['-CACHE-'],
+            'thumb_size': int(self.vals['-SLIDER-']),
+            'min_score': float(self.vals['-MIN_SCORE-']),
+            'min_area': float(self.vals['-MIN_AREA-']),
+        })
+        if not self.window.is_closed() and root.state() == 'normal':  # not maximised
+            self.cfg['window_size'] = [root.winfo_width(), root.winfo_height()]
+        save_config(self.cfg)
+
+    # -- controls --
+    def follow_controls(self):
+        """React to changes of the controls that need no button click."""
+        vals = self.vals
+        self.grid.configure(int(vals['-SLIDER-']), vals['-OVERLAY-'],
+                            cache_folder({**self.cfg, 'cache_enabled': vals['-CACHE-']}))
+
+        # list the properties of a new JSON folder, once typing has paused
+        folder = clean_path(vals['-JSON-'])
+        if folder != self.typed[0]:
+            self.typed = folder, time.monotonic()
+        elif (folder != self.json_folder and time.monotonic() - self.typed[1] > 0.5
+              and (self.job is None or self.job.kind == 'scan')):
+            if folder and os.path.isdir(folder):
+                self.start_job('scan', scan_folder, folder)
+            self.json_folder = folder
+
+        text = self.result_text
+        if self.result_vals and (not self.job or self.job.kind == 'scan') and (
+                any(vals[key] != self.result_vals[key] for key in FILTER_KEYS)
+                or any(clean_path(vals[key]) != self.result_vals[key] for key in ('-JSON-', '-IMG-'))):
+            text = 'Selection changed: click Filter & Show to update  –  ' + text
+        self.set_text('-STATUS-', text)
+
+    def clear_selection(self):
+        for key in ('-TOOLS-', '-ORIENTS-', '-COLORS-'):
+            self.window[key].update(set_to_index=[])
+        self.window['-NO_WORDS-'].update(False)
+        self.window['-MIN_SCORE-'].update(0.0)
+        self.window['-MIN_AREA-'].update(0.0)
+
+    def toggle_filters(self):
+        column = self.window['-FILTERS-']
+        show = not column.visible
+        column.update(visible=show)
+        self.window['-TOGGLE-'].update('Hide filters' if show else 'Show filters')
+        self.limit_size()
+
+    def update_list(self, key, values):
+        """Change the entries of a property list, keeping the selection."""
+        element = self.window[key]
+        if list(element.get_list_values()) != values:
+            selected = element.get()
+            element.update(values=values, set_to_index=[i for i, v in enumerate(values) if v in selected])
+
+    def show_page_name(self, index):
+        text = ''
+        if index is not None:
+            page = self.grid.pages[index]
+            text = f'{page.notebook} / {page.name}'
+        self.set_text('-HOVER-', text)
+
+    # -- background jobs --
+    def start_job(self, kind, task, *args):
+        """Start a job; a job that is still running is abandoned."""
+        if self.job:
+            self.job.cancelled.set()
+            if self.job.kind == 'scan':
+                self.json_folder = ''  # list its properties later
+        self.job = Job(kind, task, *args)
+        self.update_buttons()
+
+    def update_buttons(self):
+        kind = self.job.kind if self.job else None
+        self.window['Filter & Show'].update(disabled=kind == 'save')
+        self.window['Save results'].update(disabled=kind in ('filter', 'save'))
+        self.window['Stop'].update(disabled=kind not in ('filter', 'save'))
+
+    def stop_job(self):
+        if not self.job:
+            return
+        self.job.cancelled.set()
+        if self.job.kind == 'filter':  # saving still reports what was written
+            self.end_job()
+
+    def end_job(self):
+        self.job = None
+        self.update_buttons()
+        self.show_progress(0, 0)
+
+    def show_progress(self, current, total):
+        self.window['-PROG-'].update(current_count=current, max=max(total, 1))
+        self.set_text('-PCT-', f'{current}/{total}' if total else '')
+
+    def follow_job(self):
+        """Process the messages of the background job."""
+        job, progress = self.job, None
+        while job:
+            try:
+                kind, *content = job.messages.get_nowait()
+            except queue.Empty:
+                break
+            if kind == 'PROGRESS':
+                progress = content
+                continue
+            self.end_job()
+            if kind == 'ERROR':
+                self.message('Error', content[0])
+            else:
+                {'scan': self.scan_done, 'filter': self.filter_done, 'save': self.save_done}[job.kind](job, content[0])
+            return
+        if progress:
+            self.show_progress(*progress)
+
+    def report_problems(self, problems):
+        if problems and problems != self.problems:
+            more = f'\n… and {len(problems) - 10} more' if len(problems) > 10 else ''
+            self.message('JSON files', 'Some JSON files have problems:\n\n' + '\n'.join(problems[:10]) + more)
+        self.problems = problems
+
+    def scan_done(self, job, result):
+        tools, orients, problems, count = result
+        self.update_list('-TOOLS-', tools)
+        self.update_list('-ORIENTS-', orients)
+        if not self.result_vals:
+            self.result_text = (f'{count} pages available. Select properties and click Filter & Show.' if count
+                                else 'The JSON folder contains no JSON files with pages.')
+        self.report_problems(problems)
+
+    # -- filtering --
+    def start_filter(self):
+        folders = {}
+        for key, label in (('-JSON-', 'JSON Folder'), ('-IMG-', 'Images Root')):
+            folders[key] = clean_path(self.vals[key])
+            if not folders[key]:
+                self.message('Error', f'Please choose a folder for "{label}".')
+                return
+            if not os.path.isdir(folders[key]):
+                self.message('Error', f'{label} not found:\n{folders[key]}')
+                return
+        self.store_settings()
+        self.typed = folders['-JSON-'], 0.0
+        self.start_job('filter', filter_and_collect, folders['-JSON-'], folders['-IMG-'], {**self.vals, **folders})
+        self.grid.canvas.focus_set()  # so that the keys scroll the thumbnails
+
+    def filter_done(self, job, result):
+        self.json_folder, img_root, vals = job.args
+        found, missing = len(result.pages), len(result.missing)
+        self.update_list('-TOOLS-', result.tools)
+        self.update_list('-ORIENTS-', result.orients)
+        self.result_vals = vals
+        self.grid.show(result.pages)
+
+        if found or missing:
+            self.result_text = f'{found + missing} of {result.total} pages match'
+        elif result.total:
+            self.result_text = f'No pages match this selection ({result.total} pages searched)'
+        else:
+            self.result_text = 'The JSON folder contains no JSON files with pages.'
+        if missing:
+            example = result.missing[0]
+            self.result_text += f'; {missing} not shown because their image is missing, e.g. ' \
+                                f'{example.notebook}/{example.name}'
+        self.report_problems(result.problems)
+        if missing and not found:
+            expected = os.path.join(img_root, example.notebook, example.name)
+            self.message('Images not found',
+                         f'{missing} pages match, but none of their images was found. Images Root must contain one '
+                         f'folder per JSON file, with the same name. For example, this image is missing:\n\n{expected}')
+
+    # -- saving --
+    def start_save(self):
+        if not self.grid.pages:
+            self.message('Save results', 'There are no pages to save. Click Filter & Show, or change the '
+                                         'selection if no pages matched.')
+            return
+        overlay = self.vals['-OVERLAY-']
+        # named after the selection that produced the pages, which may have been changed since
+        name = build_filter_subdir({**self.result_vals, '-OVERLAY-': overlay})
+        folder = clean_path(self.vals['-OUT-'])
+        out_dir = os.path.abspath(os.path.join(folder or DATA_DIR / 'output', name))
+        try:
+            existing = len(os.listdir(out_dir))
+        except FileNotFoundError:
+            existing = 0
+        except OSError as err:
+            self.message('Error', f'The output folder cannot be used:\n{err}')
+            return
+        if existing:
+            choice = self.message(
+                'Save results', f'This folder already contains {existing} files:\n{out_dir}\n\n'
+                'Files with the same name would be replaced, others would be kept.',
+                ('New folder', 'Use this folder', 'Cancel'))
+            if choice == 'New folder':
+                n = 2
+                while os.path.exists(f'{out_dir}_{n}'):
+                    n += 1
+                out_dir = f'{out_dir}_{n}'
+            elif choice != 'Use this folder':
+                return
+        self.store_settings()
+        self.start_job('save', save_pages, self.grid.pages, out_dir, overlay, self.cfg.copy())
+
+    def save_done(self, job, result):
+        pages, out_dir, *_ = job.args
+        saved, failures = result
+        text = f'Saved {saved} of {len(pages)} pages to:\n{out_dir}'
+        if job.cancelled.is_set():
+            text = 'Stopped. ' + text
+        if failures:
+            more = f'\n… and {len(failures) - 10} more' if len(failures) > 10 else ''
+            text += f'\n\n{len(failures)} pages could not be saved:\n' + '\n'.join(failures[:10]) + more
+        buttons = ('OK', 'Open folder') if hasattr(os, 'startfile') else ('OK',)
+        if self.message('Save results', text, buttons) == 'Open folder':
+            try:
+                os.startfile(out_dir)
+            except OSError as err:
+                self.message('Error', f'The folder cannot be opened:\n{err}')
+
+    # -- preview --
+    def open_preview(self, index):
+        pages = self.grid.pages
+        layout = [
+            [sg.Canvas(key='-IMAGE-', size=(200, 200), pad=(0, 0), background_color=sg.theme_background_color(),
+                       expand_x=True, expand_y=True)],
+            [sg.Button('Previous'), sg.Button('Next'), sg.Button('Close'),
+             sg.Text('Wheel: zoom   Drag: move   Double-click: fit')]]
+        window = sg.Window('Preview', layout, modal=True, resizable=True, finalize=True)
+        for key, event in (('<Left>', 'Previous'), ('<Right>', 'Next'), ('<Escape>', 'Close')):
+            window.bind(key, event)
+        preview = PreviewCanvas(window['-IMAGE-'].Widget, self.ui_scale)
+
+        def show_page():
+            page = pages[index]
+            preview.show(page, self.vals['-OVERLAY-'], self.cfg['show_tool_labels'])
+            window.set_title(f'Preview {page.name}  –  {page.notebook}  ({index + 1} of {len(pages)})')
+            window['Previous'].update(disabled=index == 0)
+            window['Next'].update(disabled=index == len(pages) - 1)
+
+        show_page()
+        root = window.TKroot
+        root.update_idletasks()
+        smallest = root.winfo_reqwidth(), root.winfo_reqheight()
+        controls = smallest[1] - 200  # height of everything below the image
+        _, _, max_width, max_height = screen_area(self.window)
+        room = max_width * 0.9, max_height - controls
+        width, height = preview.image.size if preview.image else (400, 400)
+        ratio = min(room[0] / width, room[1] / height, 1.0)
+        place_window(window, max(smallest[0], round(width * ratio)), max(200, round(height * ratio)) + controls,
+                     self.window)
+        root.minsize(*smallest)
+        root.focus_force()
+
+        self.preview = window
+        while not self.close_requested:
+            event, _ = window.read()
+            if event == 'Previous' and index > 0:
+                index -= 1
+                show_page()
+            elif event == 'Next' and index < len(pages) - 1:
+                index += 1
+                show_page()
+            elif event not in ('Previous', 'Next'):
+                break
+        self.preview = None
+        preview.image = preview.photo = None  # the library keeps closed windows in memory
+        window.close()
+        self.grid.select(index)
+
+
+def main():
+    # the catalogues are many small objects; searching them less often for garbage saves loading time
+    gc.set_threshold(50_000, 50, 100)
+    App().run()
 
 
 if __name__ == '__main__':
