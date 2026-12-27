@@ -520,7 +520,7 @@ def output_names(pages):
 def to_rgb(img):
     if img.mode.startswith('I'):  # 16-bit greyscale: scale to 8 bit, convert() would clip it
         img = img.convert('I').point(lambda v: v * (1 / 256)).convert('L')
-    return img if img.mode == 'RGB' else img.convert('RGB')
+    return img.convert('RGB')  # always a new image, without the tags that belong to a TIFF file
 
 
 def word_polygons(word):
@@ -981,7 +981,7 @@ class PreviewCanvas:
         self.page, self.overlay, self.show_labels = page, overlay, show_labels
         try:
             with Image.open(page.path) as src:
-                self.image = to_rgb(src).copy()
+                self.image = to_rgb(src)
         except Exception as err:
             self.image = None
             self.message = f'This image cannot be opened.\n{type(err).__name__}: {err}'
@@ -1199,7 +1199,7 @@ def build_window(cfg):
     ]
     window = sg.Window('ScriptSight', layout, resizable=True, finalize=True)
     for key in ('-STATUS-', '-HOVER-'):
-        window[key].Widget.configure(wraplength=0)
+        window[key].Widget.configure(wraplength=0, width=1)  # a long text must not widen the window
     # if the screen is small, shorten the thumbnails and not the row below them
     window['-PROG-'].ParentRowFrame.pack(side='bottom', fill='x', before=window['-THUMB_COL-'].ParentRowFrame)
     return window
@@ -1382,7 +1382,7 @@ class App:
         text = ''
         if index is not None:
             page = self.grid.pages[index]
-            text = f'{page.notebook} / {page.name}'
+            text = f'{page.name}  –  {page.notebook}'
         self.set_text('-HOVER-', text)
 
     # -- background jobs --
@@ -1485,7 +1485,7 @@ class App:
         if missing:
             example = result.missing[0]
             self.result_text += f'; {missing} not shown because their image is missing, e.g. ' \
-                                f'{example.notebook}/{example.name}'
+                                f'{example.name}  –  {example.notebook}'
         self.report_problems(result.problems)
         if missing and not found:
             expected = os.path.join(img_root, example.notebook, example.name)
@@ -1554,6 +1554,7 @@ class App:
         for key, event in (('<Left>', 'Previous'), ('<Right>', 'Next'), ('<Escape>', 'Close')):
             window.bind(key, event)
         preview = PreviewCanvas(window['-IMAGE-'].Widget, self.ui_scale)
+        root = window.TKroot
 
         def show_page():
             page = pages[index]
@@ -1561,10 +1562,9 @@ class App:
             window.set_title(f'Preview {page.name}  –  {page.notebook}  ({index + 1} of {len(pages)})')
             window['Previous'].update(disabled=index == 0)
             window['Next'].update(disabled=index == len(pages) - 1)
+            root.update_idletasks()  # draws the page, even while an arrow key is held down
 
         show_page()
-        root = window.TKroot
-        root.update_idletasks()
         smallest = root.winfo_reqwidth(), root.winfo_reqheight()
         controls = smallest[1] - 200  # height of everything below the image
         _, _, max_width, max_height = screen_area(self.window)
