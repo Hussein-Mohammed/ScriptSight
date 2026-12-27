@@ -23,8 +23,8 @@ python scriptsight.py
   `ink_hor_red_conf-0.5_size-0.0_pred_31.12.2025`. Images keep their names. Only if the same image name
   occurs more than once is the notebook added in front, e.g. `Notebook_01_page_0001.jpg`.
 
-Overlays show the polygons of the matching words, or their bounding boxes if there are no polygons. If an image is a
-resized copy, they are scaled using the image size given in the JSON file.
+The word polygons (`segmentation`) must be in pixels of the image files. A resized copy of the images would show the
+overlays in the wrong place.
 
 ## Configuration
 

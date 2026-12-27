@@ -15,6 +15,7 @@ import stat
 import sys
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -89,13 +90,13 @@ DEFAULT_CONFIG = {
 GLOBAL_CFG = DEFAULT_CONFIG.copy()
 
 
-def read_json(path):
+def read_json(path, object_hook=None):
     """Parse a JSON file saved as UTF-8 (with or without BOM) or in the Windows code page."""
     raw = Path(path).read_bytes()
     try:
-        return json.loads(raw)
+        return json.loads(raw, object_hook=object_hook)
     except UnicodeDecodeError:
-        return json.loads(raw.decode('cp1252', errors='replace'))
+        return json.loads(raw.decode('cp1252', errors='replace'), object_hook=object_hook)
 
 
 def _check_setting(key, value):
@@ -240,16 +241,13 @@ class Word(NamedTuple):
     tool: str
     orient: str
     color_code: object  # 'R-G-B', or None if the JSON has no colour
-    segmentation: object
-    bbox: object
+    segmentation: object  # polygons in pixels of the image file
 
 
 class Page(NamedTuple):
     """One page image with its words."""
     notebook: str  # name of the JSON file and of the image folder
     name: str
-    width: float  # image size according to the JSON, 0 if unknown
-    height: float
     words: list
     path: str = ''  # image file, filled in once it has been found
 
@@ -261,6 +259,7 @@ class FilterResult(NamedTuple):
     problems: list  # messages about JSON files that could not be used
     tools: list
     orients: list
+    shape: tuple  # of the thumbnails, see thumbnail_shape()
 
 
 def _number(value):
@@ -270,9 +269,19 @@ def _number(value):
         return 0.0
 
 
+def _compact_polygons(obj):
+    """Store the polygons of an annotation as arrays, which need far less memory than lists."""
+    if isinstance(obj.get('segmentation'), list):
+        try:
+            obj['segmentation'] = [array('d', polygon) for polygon in obj['segmentation']]
+        except (TypeError, OverflowError):
+            pass  # not a list of polygons; word_polygons() deals with it
+    return obj
+
+
 def _read_notebook(path):
     """Return the pages of one JSON file and a list of problems found in it."""
-    data = read_json(path)
+    data = read_json(path, _compact_polygons)
     if not isinstance(data, dict):
         raise ValueError('not a computational visual catalogue')
 
@@ -287,7 +296,6 @@ def _read_notebook(path):
             orient=sys.intern(str(ann.get('orientation') or '').lower()),
             color_code=(ann['color_code'] or '-') if 'color_code' in ann else None,  # '-' counts as white
             segmentation=ann.get('segmentation'),
-            bbox=ann.get('bbox'),
         ))
 
     pages = []
@@ -297,8 +305,6 @@ def _read_notebook(path):
         pages.append(Page(
             notebook=path.stem,
             name=PureWindowsPath(img['file_name']).name,  # accepts both / and \
-            width=_number(img.get('width')),
-            height=_number(img.get('height')),
             words=words.get(img['id'], []),
         ))
 
@@ -379,6 +385,22 @@ def find_image_file(folder, files, name):
     return None
 
 
+def thumbnail_shape(pages):
+    """Return the width and height that thumbnails of these pages need, at most (1.0, 1.0).
+
+    This looks at 30 of the images at most. The sizes in the JSON files are of no use here:
+    they describe the page area within the image.
+    """
+    shapes = []
+    for page in pages[::max(1, math.ceil(len(pages) / 30))]:
+        try:
+            with Image.open(page.path) as img:
+                shapes.append((img.width / max(img.size), img.height / max(img.size)))
+        except Exception:
+            pass  # shown as unreadable in the grid
+    return (max(w for w, h in shapes), max(h for w, h in shapes)) if shapes else (1.0, 1.0)
+
+
 def filter_pages(pages, sel_tools, sel_orients, sel_colors, no_words, min_score=0.0, area_ratio=0.0):
     """Return the matching pages, each with only its matching words."""
     results = []
@@ -433,7 +455,7 @@ def filter_and_collect(job, json_folder, img_root, vals):
             found.append(page._replace(path=path))
         else:
             missing.append(page)
-    return FilterResult(found, len(pages), missing, problems, *gather_properties(pages))
+    return FilterResult(found, len(pages), missing, problems, *gather_properties(pages), thumbnail_shape(found))
 
 
 # ---- Output names ----
@@ -503,31 +525,12 @@ def to_rgb(img):
 
 def word_polygons(word):
     """Yield the outlines of a word as flat coordinate lists [x1, y1, x2, y2, ...]."""
-    found = False
-    if isinstance(word.segmentation, (list, tuple)):
-        segments = word.segmentation
-        if segments and isinstance(segments[0], (int, float)):
-            segments = [segments]
-        for seg in segments:
-            if isinstance(seg, (list, tuple)) and len(seg) >= 2:
-                found = True
-                yield seg
-    if not found and isinstance(word.bbox, (list, tuple)) and len(word.bbox) == 4:
-        x, y, w, h = map(_number, word.bbox)
-        yield [x, y, x + w, y, x + w, y + h, x, y + h]
-
-
-def annotation_scale(page, size):
-    """Factors from JSON coordinates to pixels of an image with the given size.
-
-    These differ from 1 only if the image is a resized copy of the annotated one.
-    """
-    width, height = size
-    if page.width > 0 and page.height > 0:
-        sx, sy = width / page.width, height / page.height
-        if abs(sx - sy) <= 0.02 * max(sx, sy):
-            return sx, sy
-    return 1.0, 1.0
+    segments = word.segmentation if isinstance(word.segmentation, list) else []
+    if segments and isinstance(segments[0], (int, float)):
+        segments = [segments]
+    for seg in segments:
+        if isinstance(seg, (list, array)) and len(seg) >= 2:
+            yield seg
 
 
 def draw_words(img, words, scale=(1.0, 1.0), offset=(0, 0), width=5, font=None, label_height=10):
@@ -605,7 +608,7 @@ def draw_overlay_and_save(page, dst, partial, cfg):
             options['compression'] = 'tiff_lzw'  # fax compression cannot hold colours
         img = to_rgb(src)
         font = ImageFont.load_default() if cfg['show_tool_labels'] else None
-        draw_words(img, page.words, annotation_scale(page, img.size), font=font)
+        draw_words(img, page.words, font=font)
         img.save(partial, format=file_format, **options)
 
 
@@ -649,8 +652,7 @@ def make_thumbnail(page, box, overlay=False, cache=None):
     if overlay and page.words:
         with Image.open(page.path) as src:
             full_size = src.size
-        sx, sy = annotation_scale(page, full_size)
-        scale = sx * img.width / full_size[0], sy * img.height / full_size[1]
+        scale = img.width / full_size[0], img.height / full_size[1]
         draw_words(img, page.words, scale, width=2 if len(page.words) <= 60 else 1)
     img.thumbnail(box)
     return img
@@ -761,6 +763,7 @@ class ThumbnailGrid:
         self.on_hover = on_hover
 
         self.pages = []
+        self.shape = 1.0, 1.0  # largest width and height of the thumbnails, relative to their size
         self.thumb_size = 128  # value of the slider
         self.overlay = False
         self.cache = None
@@ -804,9 +807,10 @@ class ThumbnailGrid:
         self._timer = canvas.after(50, self._collect)
 
     # -- content --
-    def show(self, pages):
+    def show(self, pages, shape):
         """Show a new list of pages, starting at the top."""
         self.pages = pages
+        self.shape = shape
         self.selected = None
         self.anchor = 0
         self._reset()
@@ -838,10 +842,7 @@ class ThumbnailGrid:
         self.version += 1
         self.photos.clear()
         self.size = round(self.thumb_size * self.ui_scale)
-        # use the page shape to avoid gaps between narrow pages
-        ratios = [page.width / page.height if page.width > 0 and page.height > 0 else 1 for page in self.pages]
-        width = max((min(1, r) for r in ratios), default=1)
-        height = max((min(1, 1 / r) for r in ratios), default=1)
+        width, height = self.shape  # avoids gaps between narrow pages
         self.cell = math.ceil(self.size * width) + self.GAP, math.ceil(self.size * height) + self.GAP
 
     # -- geometry --
@@ -1047,8 +1048,7 @@ class PreviewCanvas:
             Image.BICUBIC if scale > 1 else Image.LANCZOS, box=(left, top, right, bottom), reducing_gap=2.0)
         if self.overlay:
             # drawn at screen size, so outlines and labels stay readable on large scans
-            sx, sy = annotation_scale(self.page, self.image.size)
-            draw_words(shown, self.page.words, (sx * scale, sy * scale), (left * scale, top * scale), width=2,
+            draw_words(shown, self.page.words, (scale, scale), (left * scale, top * scale), width=2,
                        font=label_font(self.font_size) if self.show_labels else None,
                        label_height=self.font_size + 2)
         self.photo = ImageTk.PhotoImage(shown, master=self.canvas)
@@ -1474,7 +1474,7 @@ class App:
         self.update_list('-TOOLS-', result.tools)
         self.update_list('-ORIENTS-', result.orients)
         self.result_vals = vals
-        self.grid.show(result.pages)
+        self.grid.show(result.pages, result.shape)
 
         if found or missing:
             self.result_text = f'{found + missing} of {result.total} pages match'
