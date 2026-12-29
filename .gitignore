@@ -3,3 +3,6 @@ __pycache__/
 .thumb_cache/
 output/
 config.json.bak
+build/
+dist/
+*.spec

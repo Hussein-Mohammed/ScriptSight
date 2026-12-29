@@ -16,13 +16,14 @@ import statistics
 import sys
 import threading
 import time
+import tkinter as tk
 from array import array
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from tkinter import ttk
+from tkinter import font as tkfont, ttk
 from typing import NamedTuple
 
 try:
@@ -726,6 +727,290 @@ def save_pages(job, pages, out_dir, overlay, cfg):
         else:
             saved += 1
     return saved, failures
+# ---- Look of the controls ----
+FONT = ('Segoe UI', 10) if sys.platform == 'win32' else sg.DEFAULT_FONT
+
+
+def blend(color, other, amount):
+    """Mix two (red, green, blue) colours; an amount of 0 gives the first and 1 the other."""
+    return tuple(round(a + (b - a) * amount) for a, b in zip(color, other))
+
+
+def rounded_box(width, height, radius, fill, background, outline=None, line=0):
+    """Image of a box with smooth, rounded corners: drawn four times as large, then reduced."""
+    image = Image.new('RGB', (4 * width, 4 * height), background)
+    ImageDraw.Draw(image).rounded_rectangle((0, 0, 4 * width - 1, 4 * height - 1), 4 * radius, fill, outline, 4 * line)
+    return image.resize((width, height), Image.BOX)
+
+
+class RoundedLook:
+    """Rounded controls in the colours of the theme.
+
+    The library still creates the controls and reads their values. Only their drawing changes.
+    """
+    shared = None  # the styles are the same for all windows
+
+    @classmethod
+    def apply_to(cls, window):
+        if cls.shared is None:
+            cls.shared = cls(window.TKroot)
+        look = cls.shared
+        for element in window.key_dict.values():
+            if isinstance(element, sg.Button):
+                element.Widget.configure(style='Rounded.TButton')
+            elif isinstance(element, sg.Input):
+                look._round_input(element.Widget)
+            elif isinstance(element, sg.Listbox):
+                look._round_list(element.Widget, element.vsb)
+            elif isinstance(element, sg.Checkbox):
+                look._round_checkbox(element.Widget)
+            elif isinstance(element, sg.Slider):
+                RoundedSlider(element.Widget, element.TKIntVar, look)
+
+    def __init__(self, root):
+        def rgb(color, default):
+            try:
+                return tuple(value >> 8 for value in root.winfo_rgb(color))
+            except tk.TclError:  # the theme leaves this colour to the system
+                return default
+
+        self.root = root
+        self.scale = display_scale(root)
+        self.back = rgb(root.cget('background'), (240, 240, 240))
+        self.text = rgb(sg.theme_text_color(), (0, 0, 0))
+        self.button_text = rgb(sg.theme_button_color()[0], (255, 255, 255))
+        self.button = rgb(sg.theme_button_color()[1], (40, 59, 91))
+        self.field = rgb(sg.theme_input_background_color(), (255, 255, 255))
+        self.hover = tuple(min(255, round(1.3 * value) + 6) for value in self.button)
+        self.track = blend(self.back, self.field, 0.35)
+        self.placeholder = blend(self.back, self.field, 0.12)
+        self.images = []  # Tk shows an image only as long as it is referenced here
+        self._create_styles(ttk.Style(root))
+
+    def px(self, size):
+        """Pixels on the screen for a size at 100 % display scaling."""
+        return max(1, round(size * self.scale))
+
+    def photo(self, image):
+        self.images.append(ImageTk.PhotoImage(image, master=self.root))
+        return self.images[-1]
+
+    def _create_styles(self, style):
+        px, white, black = self.px, (255, 255, 255), (0, 0, 0)
+
+        # Tk fills a control with copies of the middle of its image, and Windows is slow at that.
+        # The images are therefore about as large as the controls, so that one copy is enough.
+        def box(width, height, fill, outline=None):
+            return self.photo(rounded_box(width, height, px(6), fill, self.back, outline, px(1.5) if outline else 0))
+
+        def element(name, *images, **options):
+            style.element_create(name, 'image', *images, padding=0, **options)
+
+        # buttons
+        size = px(160), tkfont.Font(root=self.root, font=FONT).metrics('linespace') + 2 * px(3)
+        element('Rounded.button', box(*size, self.button),
+                ('disabled', box(*size, blend(self.button, self.back, 0.7))),
+                ('pressed', box(*size, blend(self.button, black, 0.3))),
+                ('active', 'focus', box(*size, self.hover, self.button_text)), ('active', box(*size, self.hover)),
+                ('focus', box(*size, self.button, self.button_text)),
+                border=(px(7), 0), width=px(20), sticky='we')
+        style.layout('Rounded.TButton', [('Rounded.button', {'sticky': 'nswe', 'children': [
+            ('Button.padding', {'sticky': 'nswe', 'children': [('Button.label', {'sticky': 'nswe'})]})]})])
+        text = hex_color(self.button_text)
+        style.configure('Rounded.TButton', background=hex_color(self.back), foreground=text, anchor='center',
+                        padding=(px(11), px(3)), width=0, font=FONT)
+        style.map('Rounded.TButton', background=[], foreground=[
+            ('disabled', hex_color(blend(self.button_text, self.back, 0.5)))])
+
+        # frame around input fields and lists
+        size = px(800), px(140)
+        element('Rounded.field', box(*size, self.field), ('focus', box(*size, self.field, self.button)),
+                border=px(7), width=px(20), height=px(20), sticky='nswe')
+        style.layout('Rounded.TFrame', [('Rounded.field', {'sticky': 'nswe'})])
+        style.configure('Rounded.TFrame', background=hex_color(self.back))
+
+        # scrollbars, on the background of the window and of a list
+        for name, back in (('Rounded', self.back), ('List', self.field)):
+            thumb = blend(back, self.button if back == self.field else self.field, 0.45)
+
+            def bar(fill):
+                image = Image.new('RGB', (px(12), px(800)), back)
+                image.paste(rounded_box(px(8), px(800) - 2 * px(2), px(4), fill, back), (px(2), px(2)))
+                return self.photo(image)
+
+            element(f'{name}.Vertical.Scrollbar.trough', bar(back), height=1, sticky='nswe')
+            element(f'{name}.Vertical.Scrollbar.thumb', bar(thumb),
+                    ('disabled', bar(back)),  # everything is visible
+                    ('pressed', bar(blend(thumb, black, 0.15))), ('hover', bar(blend(thumb, white, 0.25))),
+                    border=(0, px(8)), height=px(24), sticky='nswe')
+            style.layout(f'{name}.Vertical.TScrollbar', [
+                (f'{name}.Vertical.Scrollbar.trough', {'sticky': 'nswe', 'children': [
+                    (f'{name}.Vertical.Scrollbar.thumb', {'expand': True, 'sticky': 'nswe'})]})])
+
+        # checkboxes; the image includes the distance to the text
+        size, k = px(17), 4
+        self.checks = []
+        for fill, mark in ((self.field, None), (self.button, self.button_text)):
+            image = rounded_box(k * size, k * size, k * px(4), fill, self.back)
+            if mark:
+                points = [(round(x * k * size), round(y * k * size))
+                          for x, y in ((0.25, 0.52), (0.43, 0.7), (0.76, 0.31))]
+                ImageDraw.Draw(image).line(points, mark, round(k * 2 * self.scale), joint='curve')
+            with_gap = Image.new('RGB', (size + px(6), size), self.back)
+            with_gap.paste(image.resize((size, size), Image.BOX), (0, 0))
+            self.checks.append(self.photo(with_gap))
+
+    def _frame_around(self, widget, padding):
+        """Put a rounded frame in the place of a widget, and the widget into it."""
+        frame = ttk.Frame(widget.master, style='Rounded.TFrame', padding=padding)
+        place = {k: v for k, v in widget.pack_info().items() if k != 'in'}
+        frame.pack(before=widget, **place)
+        frame.lower()  # behind the widget; this also keeps the order of the Tab key
+        widget.configure(borderwidth=0, highlightthickness=0)
+        widget.bind('<FocusIn>', lambda e: frame.state(['focus']), add='+')
+        widget.bind('<FocusOut>', lambda e: frame.state(['!focus']), add='+')
+        return frame
+
+    def _round_input(self, entry):
+        frame = self._frame_around(entry, (self.px(7), self.px(3)))
+        entry.pack(in_=frame, fill='x', expand=True, padx=0, pady=0)
+
+    def _round_list(self, listbox, scrollbar):
+        frame = self._frame_around(listbox, (self.px(6), self.px(2), self.px(2), self.px(2)))
+        listbox.configure(activestyle='none', selectbackground=hex_color(self.button),
+                          selectforeground=hex_color(self.button_text), selectborderwidth=0)
+        scrollbar.configure(style='List.Vertical.TScrollbar')
+        scrollbar.pack(in_=frame, side='right', fill='y')
+        listbox.pack(in_=frame, side='left', fill='both', expand=True)
+
+    def _round_checkbox(self, check):
+        off, on = self.checks
+        back = hex_color(self.back)
+        check.configure(indicatoron=False, image=off, selectimage=on, compound='left', borderwidth=0, relief='flat',
+                        offrelief='flat', overrelief='flat', selectcolor=back, activebackground=back)
+
+
+class RoundedSlider(tk.Canvas):
+    """A slider with a round handle, shown in the place of a tk.Scale.
+
+    The tk.Scale is hidden, but still holds the value and rounds it to the steps.
+    """
+
+    def __init__(self, scale, variable, look):
+        self.scale, self.look = scale, look
+        self.radius = look.px(8)
+        self.text_height = tkfont.Font(root=scale, font=scale.cget('font')).metrics('linespace')
+        super().__init__(scale.master, width=scale.winfo_reqwidth(), height=self.text_height + 2 * self.radius + 1,
+                         background=scale.cget('background'), highlightthickness=0, takefocus=True)
+        self.start, self.end = float(scale.cget('from')), float(scale.cget('to'))
+        self.step = float(scale.cget('resolution'))
+        self.grip = None  # distance between the mouse and the middle of the handle while dragging
+        self.hover = False
+        self.photo = self._redraw = None
+
+        place = {k: v for k, v in scale.pack_info().items() if k != 'in'}
+        self.pack(before=scale, **place)
+        tk.Misc.lower(self, scale)  # keeps the order of the Tab key
+        scale.pack_forget()
+
+        variable.trace_add('write', lambda *_: self.draw_soon())
+        self.bind('<Configure>', lambda e: self.draw_soon())
+        self.bind('<Button-1>', self._on_press)
+        self.bind('<B1-Motion>', self._on_drag)
+        self.bind('<ButtonRelease-1>', self._on_release)
+        for event, hover in (('<Enter>', True), ('<Leave>', False)):
+            self.bind(event, lambda e, hover=hover: self._set_hover(hover))
+        for event in ('<FocusIn>', '<FocusOut>'):
+            self.bind(event, lambda e: self.draw_soon())
+        for key, steps in (('<Left>', -1), ('<Down>', -1), ('<Right>', 1), ('<Up>', 1)):
+            self.bind(key, lambda e, steps=steps: scale.set(float(scale.get()) + steps * self.step))
+        self.bind('<Home>', lambda e: scale.set(self.start))
+        self.bind('<End>', lambda e: scale.set(self.end))
+
+    def handle_x(self):
+        """Position of the handle for the current value."""
+        part = (float(self.scale.get()) - self.start) / (self.end - self.start)
+        return self.radius + part * (self.winfo_width() - 1 - 2 * self.radius)
+
+    def _on_press(self, event):
+        self.focus_set()
+        distance = event.x - self.handle_x()
+        self.grip = distance if abs(distance) <= self.radius else 0
+        self._on_drag(event)
+
+    def _on_drag(self, event):
+        if self.grip is not None:
+            part = (event.x - self.grip - self.radius) / max(1, self.winfo_width() - 1 - 2 * self.radius)
+            self.scale.set(self.start + min(max(part, 0), 1) * (self.end - self.start))
+            self.draw_soon()
+
+    def _on_release(self, _event):
+        self.grip = None
+        self.draw_soon()
+
+    def _set_hover(self, hover):
+        self.hover = hover
+        self.draw_soon()
+
+    def draw_soon(self):
+        if self._redraw is None:
+            self._redraw = self.after_idle(self.draw)
+
+    def draw(self):
+        self._redraw = None
+        look, r, k = self.look, self.radius, 4  # drawn four times as large, then reduced
+        width, x, half = self.winfo_width(), self.handle_x(), look.px(5) / 2
+        image = Image.new('RGB', (k * width, k * (2 * r + 1)), look.back)
+        pen = ImageDraw.Draw(image)
+        top, bottom = r + 0.5 - half, r + 0.5 + half
+        for end, color in ((width - 1 - r + half, look.track), (x, look.button)):
+            pen.rounded_rectangle((k * (r - half), k * top, k * end, k * bottom), k * half, color)
+        active = self.hover or self.grip is not None
+        focus = self.focus_get() is self
+        for size, color in ((r, look.button_text if focus else look.button),
+                            (r - look.px(1.5), look.hover if active else look.button)):
+            pen.ellipse([k * v for v in (x + 0.5 - size, r + 0.5 - size, x + 0.5 + size, r + 0.5 + size)], color)
+        self.photo = ImageTk.PhotoImage(image.resize((width, 2 * r + 1), Image.BOX), master=self)
+        self.delete('all')
+        self.create_image(0, self.text_height, image=self.photo, anchor='nw')
+        value = self.tk.call(self.scale, 'get')
+        text = self.create_text(x, 0, text=value, anchor='n', font=self.scale.cget('font'), fill=hex_color(look.text))
+        left, _, right, _ = self.bbox(text)
+        self.move(text, max(0, -left) - max(0, right - width), 0)
+
+
+class RoundedProgress:
+    """A progress bar with round ends, drawn on a canvas."""
+
+    def __init__(self, canvas):
+        self.canvas, self.look = canvas, RoundedLook.shared
+        self.part = 0.0  # 0 to 1
+        self.photo = None
+        canvas.configure(width=self.look.px(360), height=self.look.px(10), highlightthickness=0)
+        canvas.bind('<Configure>', lambda e: self.draw())
+
+    def set(self, part):
+        if part != self.part:
+            self.part = part
+            self.draw()
+
+    def draw(self):
+        look, k = self.look, 4  # drawn four times as large, then reduced
+        size = width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        bar = Image.new('RGB', (k * width, k * height), look.track)
+        end = round(self.part * k * width)
+        if end:
+            ImageDraw.Draw(bar).rounded_rectangle((-k * height, 0, end, k * height), k * height / 2, look.button)
+        shape = Image.new('L', bar.size)
+        ImageDraw.Draw(shape).rounded_rectangle((0, 0, k * width - 1, k * height - 1), k * height / 2, 255)
+        image = Image.composite(bar, Image.new('RGB', bar.size, look.back), shape)
+        self.photo = ImageTk.PhotoImage(image.resize(size, Image.BOX), master=self.canvas)
+        self.canvas.delete('all')
+        self.canvas.create_image(0, 0, image=self.photo, anchor='nw')
+
+
+def hex_color(color):
+    return '#%02x%02x%02x' % color
 
 
 # ---- Thumbnail grid ----
@@ -796,13 +1081,8 @@ class ThumbnailGrid:
         self.loader = ThumbnailLoader(min(4, os.cpu_count() or 1))
         self._redraw = None
 
-        colors = sg.theme_button_color()
-        style = ttk.Style(canvas)
-        style.configure('Grid.Vertical.TScrollbar', background=colors[1], arrowcolor=colors[0],
-                        troughcolor=sg.theme_slider_color(), arrowsize=round(13 * ui_scale))
-        style.map('Grid.Vertical.TScrollbar', background=[('disabled', sg.theme_slider_color())])
         self.scrollbar = ttk.Scrollbar(canvas.master, orient='vertical', command=canvas.yview,
-                                       style='Grid.Vertical.TScrollbar')
+                                       style='Rounded.Vertical.TScrollbar')
         self.scrollbar.pack(side='right', fill='y', before=canvas)
 
         canvas.configure(yscrollincrement=1, highlightthickness=0, yscrollcommand=self._on_scroll)
@@ -946,9 +1226,10 @@ class ThumbnailGrid:
             items.append(self.canvas.create_image(x, y, image=photo))
         else:
             text = 'Cannot open\n' + self.pages[index].name if index in self.photos else ''
-            color = sg.theme_text_color()
-            items.append(self.canvas.create_rectangle(x - w, y - h, x + w, y + h, outline=color, dash=(2, 4)))
-            items.append(self.canvas.create_text(x, y, text=text, fill=color, width=2 * w, justify='center'))
+            color = hex_color(RoundedLook.shared.placeholder)
+            items.append(self.canvas.create_rectangle(x - w, y - h, x + w, y + h, fill=color, width=0))
+            items.append(self.canvas.create_text(x, y, text=text, fill=hex_color(RoundedLook.shared.text), width=2 * w,
+                                                 justify='center'))
         if index == self.selected:
             items.append(self.canvas.create_rectangle(x - w, y - h, x + w, y + h, outline='#ffb000', width=3))
         self.items[index] = items
@@ -1042,7 +1323,7 @@ class PreviewCanvas:
         self.canvas.delete('all')
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         if not self.image:
-            self.canvas.create_text(width / 2, height / 2, text=self.message, fill=sg.theme_text_color(),
+            self.canvas.create_text(width / 2, height / 2, text=self.message, fill=hex_color(RoundedLook.shared.text),
                                     width=width * 0.9, justify='center')
             return
 
@@ -1108,6 +1389,18 @@ def enable_dpi_awareness():
             pass
 
 
+def display_scale(widget):
+    """1.0 at 100 % display scaling, 1.5 at 150 %."""
+    return max(1.0, round(widget.winfo_fpixels('1i') / 96, 2))
+
+
+def open_window(title, layout, **options):
+    """Create a window with rounded controls. It stays invisible until place_window() is called."""
+    window = sg.Window(title, layout, font=FONT, use_ttk_buttons=True, alpha_channel=0, finalize=True, **options)
+    RoundedLook.apply_to(window)
+    return window
+
+
 def screen_area(window):
     """Position and size available to a window on the monitor of the given window.
 
@@ -1127,19 +1420,21 @@ def screen_area(window):
 
 
 def place_window(window, width, height, parent=None):
-    """Centre a window on the monitor of its parent, and make it fit there."""
+    """Centre a window on the monitor of its parent, make it fit there, and show it."""
     left, top, max_width, max_height = screen_area(parent or window)
     width, height = min(width, max_width), min(height, max_height)
     window.TKroot.geometry(f'{width}x{height}+{left + (max_width - width) // 2}+{top + (max_height - height) // 3}')
+    window.TKroot.update()  # paint everything before the window becomes visible
+    window.set_alpha(1)
 
 
 def show_message(title, text, buttons=('OK',), parent=None):
     """Show a message and return the button that was clicked (None if closed otherwise)."""
     layout = [[sg.Text(text, size=(80, None) if len(text) > 80 else (None, None))],
               [sg.Button(b, bind_return_key=(b == buttons[0])) for b in buttons]]
-    window = sg.Window(title, layout, modal=True, finalize=True)
-    if parent:
-        place_window(window, window.TKroot.winfo_reqwidth(), window.TKroot.winfo_reqheight(), parent)
+    window = open_window(title, layout, modal=True)
+    window.TKroot.update_idletasks()
+    place_window(window, window.TKroot.winfo_reqwidth(), window.TKroot.winfo_reqheight(), parent)
     window.bind('<Escape>', '-ESC-')
     window[buttons[0]].Widget.focus_force()  # the button that Enter activates
     event, _ = window.read()
@@ -1149,18 +1444,18 @@ def show_message(title, text, buttons=('OK',), parent=None):
 
 def build_window(cfg):
     def heading(text):
-        return [sg.Text(text, font=('Any', 13, 'bold'), pad=((0, 0), (3, 3)))]
+        return [sg.Text(text, font=(FONT[0], 13, 'bold'), pad=((0, 0), (2, 0)))]
 
     def folder_row(label, value, key):
-        return [sg.Text(label, size=(12, 1)), sg.Input(value, key=key, expand_x=True), sg.FolderBrowse(target=key)]
+        return [sg.Text(label, size=(14, 1)), sg.Input(value, key=key, expand_x=True), sg.FolderBrowse(target=key)]
 
     def property_list(label, key, rows, values=()):
-        return [sg.Text(label, size=(16, 1)),
+        return [sg.Text(label, size=(18, 1)),
                 sg.Listbox(values=list(values), select_mode='multiple', size=(20, rows), key=key),
                 sg.Text('', size=(4, 1))]
 
     def slider(label, value, maximum, step, key, help_key):
-        return [sg.Text(label, size=(14, 1)),
+        return [sg.Text(label, size=(15, 1)),
                 sg.Slider((0.0, maximum), value, resolution=step, orientation='h', size=(20, 15), key=key),
                 sg.Button('?', key=help_key, tooltip=f'What does {label} do?')]
 
@@ -1175,7 +1470,7 @@ def build_window(cfg):
             sg.Checkbox('No-text', key='-NO_WORDS-', tooltip='Show only pages without text'),
             sg.Checkbox('Overlay predictions', key='-OVERLAY-', tooltip='Draw the matching words onto the pages'),
             sg.Button('Clear selection', tooltip='Reset all properties')],
-        property_list('Text Orientation', '-ORIENTS-', 3)
+        property_list('Text Orientation', '-ORIENTS-', 2)
         + slider('Min. confidence', cfg['min_score'], 1.0, 0.05, '-MIN_SCORE-', '-HELP_SCORE-'),
         property_list('Text Colour', '-COLORS-', 6, cfg['basic_colors'])
         + slider('Min. word size', cfg['min_area'], 5.0, 0.1, '-MIN_AREA-', '-HELP_AREA-'),
@@ -1201,12 +1496,12 @@ def build_window(cfg):
          sg.Text('', key='-STATUS-', expand_x=True)],
         [sg.Canvas(key='-THUMB_COL-', size=(800, 100), pad=(0, 0), background_color=sg.theme_background_color(),
                    expand_x=True, expand_y=True)],
-        [sg.ProgressBar(1, orientation='h', size=(30, 10), key='-PROG-'),
+        [sg.Canvas(key='-PROG-', size=(1, 1), background_color=sg.theme_background_color()),
          sg.Text('', size=(12, 1), key='-PCT-'),
          sg.Button('Stop', disabled=True, tooltip='Stop filtering or saving'),
          sg.Text('', key='-HOVER-', expand_x=True)],
     ]
-    window = sg.Window('ScriptSight', layout, resizable=True, finalize=True)
+    window = open_window('ScriptSight', layout, resizable=True, element_padding=(5, 2))
     for key in ('-STATUS-', '-HOVER-'):
         window[key].Widget.configure(wraplength=0, width=1)  # a long text must not widen the window
     # if the screen is small, shorten the thumbnails and not the row below them
@@ -1220,10 +1515,8 @@ class App:
         GLOBAL_CFG.update(self.cfg)
         enable_dpi_awareness()
         self.window = build_window(self.cfg)
-        # 1.0 at 100 % display scaling, 1.5 at 150 %
-        self.ui_scale = max(1.0, round(self.window.TKroot.winfo_fpixels('1i') / 96, 2))
-        for key in ('-MIN_SCORE-', '-MIN_AREA-', '-SLIDER-'):
-            self.window[key].Widget.configure(width=round(15 * self.ui_scale), sliderlength=round(30 * self.ui_scale))
+        self.ui_scale = display_scale(self.window.TKroot)
+        self.progress = RoundedProgress(self.window['-PROG-'].Widget)
         self.texts = {}  # latest text of the status fields
         self.grid = ThumbnailGrid(
             self.window['-THUMB_COL-'].Widget, self.ui_scale,
@@ -1423,7 +1716,7 @@ class App:
         self.show_progress(0, 0)
 
     def show_progress(self, current, total):
-        self.window['-PROG-'].update(current_count=current, max=max(total, 1))
+        self.progress.set(current / total if total else 0.0)
         self.set_text('-PCT-', f'{current}/{total}' if total else '')
 
     def follow_job(self):
@@ -1559,7 +1852,7 @@ class App:
                        expand_x=True, expand_y=True)],
             [sg.Button('Previous'), sg.Button('Next'), sg.Button('Close'),
              sg.Text('Wheel: zoom   Drag: move   Double-click: fit')]]
-        window = sg.Window('Preview', layout, modal=True, resizable=True, finalize=True)
+        window = open_window('Preview', layout, modal=True, resizable=True)
         for key, event in (('<Left>', 'Previous'), ('<Right>', 'Next'), ('<Escape>', 'Close')):
             window.bind(key, event)
         preview = PreviewCanvas(window['-IMAGE-'].Widget, self.ui_scale)

@@ -14,6 +14,26 @@ pip install -r requirements.txt
 python scriptsight.py
 ```
 
+In PyCharm: open this folder as a project, choose a Python interpreter in the settings (*Python > Interpreter*), run the
+first command in the *Terminal* window, then right-click `scriptsight.py` and choose *Run*.
+
+## Building a Windows program
+
+This creates a single file, `ScriptSight.exe`, that also runs on Windows computers without Python. In the PyCharm
+terminal on Windows:
+
+```
+pip install -r requirements.txt pyinstaller
+python -m PyInstaller --onefile --windowed --name ScriptSight scriptsight.py
+```
+
+- The result is `dist\ScriptSight.exe`. Copy it to a folder of its own, because it saves `config.json` next to itself.
+- Repeat the second command after every change of the code.
+- With Anaconda or Miniconda, run the commands in the activated environment. Otherwise, the program may not start.
+- Without `--onefile`, the result is the folder `dist\ScriptSight`. It starts faster, but must be copied as a whole.
+- Windows may warn about an unknown publisher at the first start, because the file is not signed. Choose *More info* and
+  *Run anyway*.
+
 ## Folder structure
 
 - **JSON Folder**: one JSON file per notebook, e.g. `Notebook_01.json`.
